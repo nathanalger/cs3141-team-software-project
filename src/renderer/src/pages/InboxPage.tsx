@@ -74,15 +74,53 @@ type EmailPageRequest = {
    pageSize: number;
 };
 
-const emailPageCaches = new WeakMap<Window['desktop'], Map<string, EmailPageCache>>();
+type RendererCache = {
+   emailPages: Map<string, EmailPageCache>;
+   mailboxes: Map<number, MailboxInfo[]>;
+   mailboxRequests: Map<number, Promise<MailboxInfo[]>>;
+};
 
-function getEmailPageCaches(): Map<string, EmailPageCache> {
-   let caches = emailPageCaches.get(window.desktop);
-   if (!caches) {
-      caches = new Map();
-      emailPageCaches.set(window.desktop, caches);
+const rendererCaches = new WeakMap<Window['desktop'], RendererCache>();
+
+function getRendererCache(): RendererCache {
+   let cache = rendererCaches.get(window.desktop);
+   if (!cache) {
+      cache = { emailPages: new Map(), mailboxes: new Map(), mailboxRequests: new Map() };
+      rendererCaches.set(window.desktop, cache);
    }
-   return caches;
+   return cache;
+}
+
+function normalizeMailboxes(mailboxes: MailboxInfo[]): MailboxInfo[] {
+   const withInbox = mailboxes.some((mailbox) => mailbox.path.toUpperCase() === 'INBOX')
+      ? mailboxes
+      : [INBOX_FALLBACK, ...mailboxes];
+   const visibleMailboxes = withInbox
+      .filter((mailbox) => !mailbox.flags.some((flag) => flag.toLowerCase() === '\\noselect'))
+      .sort((left, right) => mailboxOrder(left) - mailboxOrder(right) || left.name.localeCompare(right.name));
+   return visibleMailboxes.length ? visibleMailboxes : [INBOX_FALLBACK];
+}
+
+function loadMailboxes(accountID: number): Promise<MailboxInfo[]> {
+   const cache = getRendererCache();
+   const cachedMailboxes = cache.mailboxes.get(accountID);
+   if (cachedMailboxes) return Promise.resolve(cachedMailboxes);
+
+   const pendingRequest = cache.mailboxRequests.get(accountID);
+   if (pendingRequest) return pendingRequest;
+
+   const request = window.desktop
+      .listMailboxes(accountID)
+      .then((mailboxes) => {
+         const normalized = normalizeMailboxes(mailboxes);
+         cache.mailboxes.set(accountID, normalized);
+         return normalized;
+      })
+      .finally(() => {
+         cache.mailboxRequests.delete(accountID);
+      });
+   cache.mailboxRequests.set(accountID, request);
+   return request;
 }
 
 async function ensureEmailPage(cache: EmailPageCache, pageIndex: number, request: EmailPageRequest): Promise<void> {
@@ -157,8 +195,10 @@ const InboxPage = () => {
             const initialAccount = loadedAccounts.find((account) => account.isDefault) ?? loadedAccounts[0];
             setSelectedAccountID(initialAccount?.accountID);
             if (initialAccount) {
+               const cachedMailboxes = getRendererCache().mailboxes.get(initialAccount.accountID);
+               setMailboxes(cachedMailboxes ?? [INBOX_FALLBACK]);
+               setMailboxesLoading(!cachedMailboxes);
                setLoading(true);
-               setMailboxesLoading(true);
             }
          })
          .catch((cause: unknown) => {
@@ -176,17 +216,9 @@ const InboxPage = () => {
       if (selectedAccountID === undefined) return;
 
       let active = true;
-      window.desktop
-         .listMailboxes(selectedAccountID)
+      void loadMailboxes(selectedAccountID)
          .then((loadedMailboxes) => {
-            if (!active) return;
-            const withInbox = loadedMailboxes.some((mailbox) => mailbox.path.toUpperCase() === 'INBOX')
-               ? loadedMailboxes
-               : [INBOX_FALLBACK, ...loadedMailboxes];
-            const visibleMailboxes = withInbox
-               .filter((mailbox) => !mailbox.flags.some((flag) => flag.toLowerCase() === '\\noselect'))
-               .sort((left, right) => mailboxOrder(left) - mailboxOrder(right) || left.name.localeCompare(right.name));
-            setMailboxes(visibleMailboxes.length ? visibleMailboxes : [INBOX_FALLBACK]);
+            if (active) setMailboxes(loadedMailboxes);
          })
          .catch((cause: unknown) => {
             if (active) {
@@ -205,7 +237,7 @@ const InboxPage = () => {
    const cacheKey = selectedAccountID === undefined ? undefined : `${selectedAccountID}:${selectedMailbox}:${pageSize}`;
 
    const loadInbox = useCallback(() => {
-      if (cacheKey) getEmailPageCaches().delete(cacheKey);
+      if (cacheKey) getRendererCache().emailPages.delete(cacheKey);
       setPageIndex(0);
       displayedPageIndex.current = 0;
       setHasNextPage(false);
@@ -220,10 +252,10 @@ const InboxPage = () => {
       const requestID = ++fetchRequestID.current;
       if (selectedAccountID === undefined || cacheKey === undefined) return;
 
-      let cache = getEmailPageCaches().get(cacheKey);
+      let cache = getRendererCache().emailPages.get(cacheKey);
       if (!cache) {
          cache = { pages: [], pending: new Map() };
-         getEmailPageCaches().set(cacheKey, cache);
+         getRendererCache().emailPages.set(cacheKey, cache);
       }
       const activeCache = cache;
       const request = { accountID: selectedAccountID, mailbox: selectedMailbox, pageSize };
@@ -264,10 +296,10 @@ const InboxPage = () => {
    const goToPage = async (targetPage: number) => {
       if (selectedAccountID === undefined || cacheKey === undefined || targetPage < 0) return;
       const requestID = fetchRequestID.current;
-      let cache = getEmailPageCaches().get(cacheKey);
+      let cache = getRendererCache().emailPages.get(cacheKey);
       if (!cache) {
          cache = { pages: [], pending: new Map() };
-         getEmailPageCaches().set(cacheKey, cache);
+         getRendererCache().emailPages.set(cacheKey, cache);
       }
       setLoading(true);
       setError(undefined);
@@ -318,8 +350,9 @@ const InboxPage = () => {
    const selectAccount = (accountID: number) => {
       setSelectedAccountID(accountID);
       setSelectedMailbox('INBOX');
-      setMailboxes([INBOX_FALLBACK]);
-      setMailboxesLoading(true);
+      const cachedMailboxes = getRendererCache().mailboxes.get(accountID);
+      setMailboxes(cachedMailboxes ?? [INBOX_FALLBACK]);
+      setMailboxesLoading(!cachedMailboxes);
       setOpenedEmail(undefined);
       setMessages([]);
       setError(undefined);

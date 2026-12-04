@@ -218,5 +218,6 @@ describe('InboxPage', () => {
 
       expect(await screen.findByText('Page 1')).toBeTruthy();
       expect(desktop.fetchEmails).toHaveBeenCalledTimes(3);
+      expect(desktop.listMailboxes).toHaveBeenCalledTimes(1);
    });
 });
