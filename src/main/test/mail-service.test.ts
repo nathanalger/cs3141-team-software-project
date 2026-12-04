@@ -64,6 +64,7 @@ vi.mock('../email-filesystem', () => ({
 
 import {
    fetchEmails,
+   getMailboxSyncState,
    listMailboxes,
    sendEmail,
    testMailConnections,
@@ -220,6 +221,27 @@ describe('mail service', () => {
       }])
       expect(mocks.imap.logout).toHaveBeenCalledOnce()
       expect(mocks.imap.close).toHaveBeenCalledOnce()
+   })
+
+   it('returns lightweight mailbox sync state and releases its read-only lock', async () => {
+      mocks.imap.mailbox = {
+         uidValidity: 9n,
+         uidNext: 12,
+         exists: 11,
+         highestModseq: 25n,
+      }
+
+      await expect(getMailboxSyncState({ accountID: 1, mailbox: 'INBOX' })).resolves.toEqual({
+         uidValidity: 9,
+         uidNext: 12,
+         exists: 11,
+         highestModseq: '25',
+      })
+      expect(mocks.imap.getMailboxLock).toHaveBeenCalledWith('INBOX', { readOnly: true })
+      expect(mocks.lock.release).toHaveBeenCalledOnce()
+      expect(mocks.imap.logout).toHaveBeenCalledOnce()
+      expect(mocks.imap.close).toHaveBeenCalledOnce()
+      expect(mocks.imap.fetchAll).not.toHaveBeenCalled()
    })
 
    it('rejects invalid fetch pagination before connecting to IMAP', async () => {

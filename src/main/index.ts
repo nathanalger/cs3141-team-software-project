@@ -3,11 +3,17 @@ import { app, BrowserWindow, ipcMain, Menu, nativeTheme, type IpcMainInvokeEvent
 import { join } from 'node:path';
 import * as config from '../config';
 import { readSettings, writeSetting } from './settings';
-import { fetchEmails, listMailboxes, sendEmail, testMailConnections } from './mail-service';
+import { fetchEmails, getMailboxSyncState, listMailboxes, sendEmail, testMailConnections } from './mail-service';
 import { init as initializeDatabase } from './db';
 import { AccountDao } from './dao/AccountDao';
 import { init as initMailStore } from './email-filesystem';
-import type { AccountInput, AccountUpdateInput, FetchEmailsRequest, SendEmailRequest } from '../shared/email';
+import type {
+   AccountInput,
+   AccountUpdateInput,
+   FetchEmailsRequest,
+   MailboxSyncRequest,
+   SendEmailRequest,
+} from '../shared/email';
 
 app.on('render-process-gone', (_event, _webContents, details) => {
    console.error('[main] Renderer process gone:', details);
@@ -69,7 +75,12 @@ ipcMain.handle('mail:test-connections', async (event) => {
 ipcMain.handle('mail:list-mailboxes', async (event, accountID?: number) => {
    getWindowFromEvent(event);
    return await listMailboxes(accountID);
-});ipcMain.handle('mail:fetch-emails', async (event, request: FetchEmailsRequest) => {
+});
+ipcMain.handle('mail:get-sync-state', async (event, request: MailboxSyncRequest) => {
+   getWindowFromEvent(event);
+   return await getMailboxSyncState(request);
+});
+ipcMain.handle('mail:fetch-emails', async (event, request: FetchEmailsRequest) => {
    getWindowFromEvent(event);
    return await fetchEmails(request);
 });

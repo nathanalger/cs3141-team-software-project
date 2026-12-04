@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { generateSampleEmails } from '../../../../types/email';
@@ -48,13 +48,19 @@ const mailboxes: MailboxInfo[] = [
 ];
 
 type DesktopMocks = Partial<
-   Record<'getAccounts' | 'listMailboxes' | 'fetchEmails' | 'sendEmail', ReturnType<typeof vi.fn>>
+   Record<'getAccounts' | 'listMailboxes' | 'getMailboxSyncState' | 'fetchEmails' | 'sendEmail', ReturnType<typeof vi.fn>>
 >;
 
 function installDesktop(overrides: DesktopMocks = {}) {
    const desktop = {
       getAccounts: vi.fn().mockResolvedValue(accounts),
       listMailboxes: vi.fn().mockResolvedValue(mailboxes),
+      getMailboxSyncState: vi.fn().mockResolvedValue({
+         uidValidity: 123,
+         uidNext: 76,
+         exists: 75,
+         highestModseq: '75',
+      }),
       fetchEmails: vi.fn().mockResolvedValue([]),
       sendEmail: vi.fn().mockResolvedValue({ messageId: '<sent@example.com>' }),
       ...overrides,
@@ -219,5 +225,35 @@ describe('InboxPage', () => {
       expect(await screen.findByText('Page 1')).toBeTruthy();
       expect(desktop.fetchEmails).toHaveBeenCalledTimes(3);
       expect(desktop.listMailboxes).toHaveBeenCalledTimes(1);
+   });
+
+   it('refreshes cached pages when IMAP state changes after the freshness window', async () => {
+      const emails = generateSampleEmails(75).reverse();
+      const fetchEmails = vi.fn(
+         async (request: { limit?: number; beforeUID?: number }) =>
+            emails
+               .filter((email) => request.beforeUID === undefined || email.uid < request.beforeUID)
+               .slice(0, request.limit ?? 25),
+      );
+      const getMailboxSyncState = vi
+         .fn()
+         .mockResolvedValueOnce({ uidValidity: 123, uidNext: 76, exists: 75, highestModseq: '75' })
+         .mockResolvedValueOnce({ uidValidity: 123, uidNext: 77, exists: 76, highestModseq: '76' });
+      installDesktop({ fetchEmails, getMailboxSyncState });
+      const now = Date.now();
+      const mockedNow = vi.spyOn(Date, 'now').mockReturnValue(now);
+
+      renderMailPages();
+      await waitFor(() => expect(fetchEmails).toHaveBeenCalledTimes(3));
+
+      mockedNow.mockReturnValue(now + 60_001);
+      await act(async () => {
+         window.dispatchEvent(new Event('focus'));
+         await Promise.resolve();
+      });
+
+      await waitFor(() => expect(getMailboxSyncState).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(fetchEmails).toHaveBeenCalledTimes(6));
+      expect(fetchEmails).toHaveBeenNthCalledWith(4, { accountID: 1, mailbox: 'INBOX', limit: 25 });
    });
 });

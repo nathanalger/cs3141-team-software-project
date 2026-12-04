@@ -4,7 +4,12 @@ import { useNavigate } from 'react-router-dom';
 import EmailGrid from '../components/EmailGrid';
 import EmailRenderer from '../components/EmailRenderer';
 import type { StoredEmail } from '../../../types/email';
-import type { Account, FetchEmailsRequest, MailboxInfo } from '../../../shared/email';
+import type {
+   Account,
+   FetchEmailsRequest,
+   MailboxInfo,
+   MailboxSyncState,
+} from '../../../shared/email';
 import { useSettings } from '../hooks/useSettings';
 import Section from '../components/Section';
 import { getSettingKey } from '../../../types/settings';
@@ -74,18 +79,43 @@ type EmailPageRequest = {
    pageSize: number;
 };
 
-type RendererCache = {
-   emailPages: Map<string, EmailPageCache>;
-   mailboxes: Map<number, MailboxInfo[]>;
-   mailboxRequests: Map<number, Promise<MailboxInfo[]>>;
+type CachedMailboxList = {
+   mailboxes: MailboxInfo[];
+   checkedAt: number;
 };
 
+type CachedMailboxSyncState = MailboxSyncState & {
+   checkedAt: number;
+};
+
+type MailboxSyncCheck = {
+   changed: boolean;
+   state: MailboxSyncState;
+};
+
+type RendererCache = {
+   emailPages: Map<string, EmailPageCache>;
+   mailboxes: Map<number, CachedMailboxList>;
+   mailboxRequests: Map<number, Promise<MailboxInfo[]>>;
+   mailboxSyncStates: Map<string, CachedMailboxSyncState>;
+   mailboxSyncRequests: Map<string, Promise<MailboxSyncCheck>>;
+};
+
+const DEFAULT_EMAIL_PAGE_SIZE = 25;
+const MAILBOX_LIST_TTL_MS = 5 * 60 * 1000;
+const MAILBOX_SYNC_TTL_MS = 60 * 1000;
 const rendererCaches = new WeakMap<Window['desktop'], RendererCache>();
 
 function getRendererCache(): RendererCache {
    let cache = rendererCaches.get(window.desktop);
    if (!cache) {
-      cache = { emailPages: new Map(), mailboxes: new Map(), mailboxRequests: new Map() };
+      cache = {
+         emailPages: new Map(),
+         mailboxes: new Map(),
+         mailboxRequests: new Map(),
+         mailboxSyncStates: new Map(),
+         mailboxSyncRequests: new Map(),
+      };
       rendererCaches.set(window.desktop, cache);
    }
    return cache;
@@ -101,10 +131,16 @@ function normalizeMailboxes(mailboxes: MailboxInfo[]): MailboxInfo[] {
    return visibleMailboxes.length ? visibleMailboxes : [INBOX_FALLBACK];
 }
 
-function loadMailboxes(accountID: number): Promise<MailboxInfo[]> {
+function loadMailboxes(accountID: number, force = false): Promise<MailboxInfo[]> {
    const cache = getRendererCache();
    const cachedMailboxes = cache.mailboxes.get(accountID);
-   if (cachedMailboxes) return Promise.resolve(cachedMailboxes);
+   if (
+      !force &&
+      cachedMailboxes &&
+      Date.now() - cachedMailboxes.checkedAt < MAILBOX_LIST_TTL_MS
+   ) {
+      return Promise.resolve(cachedMailboxes.mailboxes);
+   }
 
    const pendingRequest = cache.mailboxRequests.get(accountID);
    if (pendingRequest) return pendingRequest;
@@ -113,7 +149,7 @@ function loadMailboxes(accountID: number): Promise<MailboxInfo[]> {
       .listMailboxes(accountID)
       .then((mailboxes) => {
          const normalized = normalizeMailboxes(mailboxes);
-         cache.mailboxes.set(accountID, normalized);
+         cache.mailboxes.set(accountID, { mailboxes: normalized, checkedAt: Date.now() });
          return normalized;
       })
       .finally(() => {
@@ -121,6 +157,65 @@ function loadMailboxes(accountID: number): Promise<MailboxInfo[]> {
       });
    cache.mailboxRequests.set(accountID, request);
    return request;
+}
+
+function mailboxSyncKey(accountID: number, mailbox: string): string {
+   return `${accountID}:${mailbox}`;
+}
+
+function emailPageCacheKey(accountID: number, mailbox: string, pageSize: number): string {
+   return `${accountID}:${mailbox}:${pageSize}`;
+}
+
+function getOrCreateEmailPageCache(cache: RendererCache, key: string): EmailPageCache {
+   let pageCache = cache.emailPages.get(key);
+   if (!pageCache) {
+      pageCache = { pages: [], pending: new Map() };
+      cache.emailPages.set(key, pageCache);
+   }
+   return pageCache;
+}
+
+function revalidateMailbox(accountID: number, mailbox: string): Promise<MailboxSyncCheck> {
+   const cache = getRendererCache();
+   const key = mailboxSyncKey(accountID, mailbox);
+   const previous = cache.mailboxSyncStates.get(key);
+   if (previous && Date.now() - previous.checkedAt < MAILBOX_SYNC_TTL_MS) {
+      return Promise.resolve({ changed: false, state: previous });
+   }
+
+   const pendingRequest = cache.mailboxSyncRequests.get(key);
+   if (pendingRequest) return pendingRequest;
+
+   const request = window.desktop
+      .getMailboxSyncState({ accountID, mailbox })
+      .then((state) => {
+         const changed = previous !== undefined && mailboxStateChanged(previous, state);
+         cache.mailboxSyncStates.set(key, { ...state, checkedAt: Date.now() });
+         if (changed) clearMailboxEmailPages(cache, accountID, mailbox);
+         return { changed, state };
+      })
+      .finally(() => {
+         cache.mailboxSyncRequests.delete(key);
+      });
+   cache.mailboxSyncRequests.set(key, request);
+   return request;
+}
+
+function mailboxStateChanged(previous: MailboxSyncState, current: MailboxSyncState): boolean {
+   return (
+      previous.uidValidity !== current.uidValidity ||
+      previous.uidNext !== current.uidNext ||
+      previous.exists !== current.exists ||
+      previous.highestModseq !== current.highestModseq
+   );
+}
+
+function clearMailboxEmailPages(cache: RendererCache, accountID: number, mailbox: string): void {
+   const prefix = `${accountID}:${mailbox}:`;
+   for (const key of cache.emailPages.keys()) {
+      if (key.startsWith(prefix)) cache.emailPages.delete(key);
+   }
 }
 
 async function ensureEmailPage(cache: EmailPageCache, pageIndex: number, request: EmailPageRequest): Promise<void> {
@@ -195,10 +290,17 @@ const InboxPage = () => {
             const initialAccount = loadedAccounts.find((account) => account.isDefault) ?? loadedAccounts[0];
             setSelectedAccountID(initialAccount?.accountID);
             if (initialAccount) {
+               const cachedPage =
+                  getRendererCache().emailPages.get(
+                     emailPageCacheKey(initialAccount.accountID, 'INBOX', DEFAULT_EMAIL_PAGE_SIZE),
+                  )?.pages[0];
                const cachedMailboxes = getRendererCache().mailboxes.get(initialAccount.accountID);
-               setMailboxes(cachedMailboxes ?? [INBOX_FALLBACK]);
-               setMailboxesLoading(!cachedMailboxes);
-               setLoading(true);
+               setMailboxes(cachedMailboxes?.mailboxes ?? [INBOX_FALLBACK]);
+               setMailboxesLoading(
+                  !cachedMailboxes || Date.now() - cachedMailboxes.checkedAt >= MAILBOX_LIST_TTL_MS,
+               );
+               setMessages(cachedPage ?? []);
+               setLoading(cachedPage === undefined);
             }
          })
          .catch((cause: unknown) => {
@@ -237,49 +339,80 @@ const InboxPage = () => {
    const cacheKey = selectedAccountID === undefined ? undefined : `${selectedAccountID}:${selectedMailbox}:${pageSize}`;
 
    const loadInbox = useCallback(() => {
-      if (cacheKey) getRendererCache().emailPages.delete(cacheKey);
+      if (selectedAccountID !== undefined) {
+         const cache = getRendererCache();
+         clearMailboxEmailPages(cache, selectedAccountID, selectedMailbox);
+         cache.mailboxSyncStates.delete(mailboxSyncKey(selectedAccountID, selectedMailbox));
+      }
       setPageIndex(0);
       displayedPageIndex.current = 0;
       setHasNextPage(false);
       setMessages([]);
       setError(undefined);
       setLoading(true);
+      if (selectedAccountID !== undefined) {
+         setMailboxesLoading(true);
+         void loadMailboxes(selectedAccountID, true)
+            .then((loadedMailboxes) => {
+               setMailboxes(loadedMailboxes);
+               if (!loadedMailboxes.some((mailbox) => mailbox.path === selectedMailbox)) {
+                  setSelectedMailbox('INBOX');
+               }
+            })
+            .catch((cause: unknown) => {
+               setError(errorText(cause, 'Unable to refresh email folders.'));
+            })
+            .finally(() => setMailboxesLoading(false));
+      }
       setRefreshVersion((version) => version + 1);
-   }, [cacheKey]);
+   }, [selectedAccountID, selectedMailbox]);
 
    useEffect(() => {
       if (accountsLoading) return;
       const requestID = ++fetchRequestID.current;
       if (selectedAccountID === undefined || cacheKey === undefined) return;
 
-      let cache = getRendererCache().emailPages.get(cacheKey);
-      if (!cache) {
-         cache = { pages: [], pending: new Map() };
-         getRendererCache().emailPages.set(cacheKey, cache);
-      }
-      const activeCache = cache;
+      const rendererCache = getRendererCache();
+      let activeCache = getOrCreateEmailPageCache(rendererCache, cacheKey);
       const request = { accountID: selectedAccountID, mailbox: selectedMailbox, pageSize };
-      void ensureEmailPage(activeCache, 0, request)
-         .then(() => {
+      void (async () => {
+         try {
+            const result = await revalidateMailbox(selectedAccountID, selectedMailbox);
             if (requestID !== fetchRequestID.current) return;
-            setMessages(activeCache.pages[0] ?? []);
-            setHasNextPage(pageHasNext(activeCache, 0, pageSize));
-            setCacheVersion((version) => version + 1);
-            void ensureEmailPage(activeCache, 2, request)
-               .then(() => {
-                  if (requestID === fetchRequestID.current) {
-                     setCacheVersion((version) => version + 1);
-                     if (displayedPageIndex.current === 0) {
-                        setHasNextPage(pageHasNext(activeCache, 0, pageSize));
-                     }
+            if (result.changed) {
+               activeCache = getOrCreateEmailPageCache(rendererCache, cacheKey);
+               displayedPageIndex.current = 0;
+               setPageIndex(0);
+               setMessages([]);
+               setHasNextPage(false);
+               setLoading(true);
+            }
+         } catch (cause) {
+            if (requestID === fetchRequestID.current) {
+               setError(errorText(cause, `Unable to check ${selectedMailbox} for changes.`));
+            }
+         }
+
+         await ensureEmailPage(activeCache, 0, request);
+         if (requestID !== fetchRequestID.current) return;
+         setMessages(activeCache.pages[0] ?? []);
+         setHasNextPage(pageHasNext(activeCache, 0, pageSize));
+         setCacheVersion((version) => version + 1);
+         void ensureEmailPage(activeCache, 2, request)
+            .then(() => {
+               if (requestID === fetchRequestID.current) {
+                  setCacheVersion((version) => version + 1);
+                  if (displayedPageIndex.current === 0) {
+                     setHasNextPage(pageHasNext(activeCache, 0, pageSize));
                   }
-               })
-               .catch((cause: unknown) => {
-                  if (requestID === fetchRequestID.current) {
-                     setError(errorText(cause, `Unable to prefetch messages from ${selectedMailbox}.`));
-                  }
-               });
-         })
+               }
+            })
+            .catch((cause: unknown) => {
+               if (requestID === fetchRequestID.current) {
+                  setError(errorText(cause, `Unable to prefetch messages from ${selectedMailbox}.`));
+               }
+            });
+      })()
          .catch((cause: unknown) => {
             if (requestID === fetchRequestID.current) {
                setError(errorText(cause, `Unable to fetch messages from ${selectedMailbox}.`));
@@ -292,6 +425,57 @@ const InboxPage = () => {
          if (fetchRequestID.current === requestID) fetchRequestID.current += 1;
       };
    }, [accountsLoading, cacheKey, pageSize, refreshVersion, selectedAccountID, selectedMailbox]);
+
+   const checkMailboxForChanges = useCallback(async () => {
+      if (selectedAccountID === undefined) return;
+      try {
+         const result = await revalidateMailbox(selectedAccountID, selectedMailbox);
+         if (!result.changed) return;
+
+         displayedPageIndex.current = 0;
+         setPageIndex(0);
+         setMessages([]);
+         setHasNextPage(false);
+         setError(undefined);
+         setLoading(true);
+         setRefreshVersion((version) => version + 1);
+      } catch (cause) {
+         setError(errorText(cause, `Unable to check ${selectedMailbox} for changes.`));
+      }
+   }, [selectedAccountID, selectedMailbox]);
+
+   const refreshStaleMailboxes = useCallback(async () => {
+      if (selectedAccountID === undefined) return;
+      const cached = getRendererCache().mailboxes.get(selectedAccountID);
+      if (cached && Date.now() - cached.checkedAt < MAILBOX_LIST_TTL_MS) return;
+
+      setMailboxesLoading(true);
+      try {
+         const loadedMailboxes = await loadMailboxes(selectedAccountID);
+         setMailboxes(loadedMailboxes);
+         if (!loadedMailboxes.some((mailbox) => mailbox.path === selectedMailbox)) {
+            setSelectedMailbox('INBOX');
+         }
+      } catch (cause) {
+         setError(errorText(cause, 'Unable to refresh email folders.'));
+      } finally {
+         setMailboxesLoading(false);
+      }
+   }, [selectedAccountID, selectedMailbox]);
+
+   useEffect(() => {
+      if (selectedAccountID === undefined) return;
+      const handleFocus = () => {
+         void checkMailboxForChanges();
+         void refreshStaleMailboxes();
+      };
+      const timer = window.setInterval(handleFocus, MAILBOX_SYNC_TTL_MS);
+      window.addEventListener('focus', handleFocus);
+      return () => {
+         window.clearInterval(timer);
+         window.removeEventListener('focus', handleFocus);
+      };
+   }, [checkMailboxForChanges, refreshStaleMailboxes, selectedAccountID]);
 
    const goToPage = async (targetPage: number) => {
       if (selectedAccountID === undefined || cacheKey === undefined || targetPage < 0) return;
@@ -351,26 +535,34 @@ const InboxPage = () => {
       setSelectedAccountID(accountID);
       setSelectedMailbox('INBOX');
       const cachedMailboxes = getRendererCache().mailboxes.get(accountID);
-      setMailboxes(cachedMailboxes ?? [INBOX_FALLBACK]);
-      setMailboxesLoading(!cachedMailboxes);
+      const cachedPage =
+         getRendererCache().emailPages.get(emailPageCacheKey(accountID, 'INBOX', pageSize))?.pages[0];
+      setMailboxes(cachedMailboxes?.mailboxes ?? [INBOX_FALLBACK]);
+      setMailboxesLoading(
+         !cachedMailboxes || Date.now() - cachedMailboxes.checkedAt >= MAILBOX_LIST_TTL_MS,
+      );
       setOpenedEmail(undefined);
-      setMessages([]);
+      setMessages(cachedPage ?? []);
       setError(undefined);
       setPageIndex(0);
       displayedPageIndex.current = 0;
       setHasNextPage(false);
-      setLoading(true);
+      setLoading(cachedPage === undefined);
    };
 
    const selectMailbox = (mailbox: string) => {
       setSelectedMailbox(mailbox);
       setOpenedEmail(undefined);
-      setMessages([]);
+      const cachedPage =
+         selectedAccountID === undefined
+            ? undefined
+            : getRendererCache().emailPages.get(emailPageCacheKey(selectedAccountID, mailbox, pageSize))?.pages[0];
+      setMessages(cachedPage ?? []);
       setError(undefined);
       setPageIndex(0);
       displayedPageIndex.current = 0;
       setHasNextPage(false);
-      setLoading(true);
+      setLoading(cachedPage === undefined);
    };
 
    const showPreview = values[getSettingKey('inbox', 'message-list', 'show-preview')] !== false;
@@ -490,12 +682,19 @@ const InboxPage = () => {
                               aria-label="Emails per page"
                               value={pageSize}
                               onChange={(event) => {
-                                 setPageSize(Number(event.target.value));
+                                 const nextPageSize = Number(event.target.value);
+                                 const cachedPage =
+                                    selectedAccountID === undefined
+                                       ? undefined
+                                       : getRendererCache().emailPages.get(
+                                            emailPageCacheKey(selectedAccountID, selectedMailbox, nextPageSize),
+                                         )?.pages[0];
+                                 setPageSize(nextPageSize);
                                  setPageIndex(0);
                                  displayedPageIndex.current = 0;
                                  setHasNextPage(false);
-                                 setMessages([]);
-                                 setLoading(true);
+                                 setMessages(cachedPage ?? []);
+                                 setLoading(cachedPage === undefined);
                                  setError(undefined);
                               }}
                               style={{
