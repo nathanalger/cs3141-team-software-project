@@ -87,7 +87,7 @@ describe('InboxPage', () => {
       renderMailPages();
 
       expect(await screen.findByText(emails[0].message.subject)).toBeTruthy();
-      expect(desktop.fetchEmails).toHaveBeenCalledWith({ accountID: 1, mailbox: 'INBOX', limit: 50 });
+      expect(desktop.fetchEmails).toHaveBeenCalledWith({ accountID: 1, mailbox: 'INBOX', limit: 25 });
       expect(desktop.listMailboxes).toHaveBeenCalledWith(1);
    });
 
@@ -103,7 +103,7 @@ describe('InboxPage', () => {
 
       await waitFor(() => {
          expect(desktop.listMailboxes).toHaveBeenCalledWith(2);
-         expect(desktop.fetchEmails).toHaveBeenCalledWith({ accountID: 2, mailbox: 'INBOX', limit: 50 });
+         expect(desktop.fetchEmails).toHaveBeenCalledWith({ accountID: 2, mailbox: 'INBOX', limit: 25 });
       });
    });
 
@@ -115,7 +115,62 @@ describe('InboxPage', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Sent' }));
 
       await waitFor(() => {
-         expect(desktop.fetchEmails).toHaveBeenCalledWith({ accountID: 1, mailbox: 'Sent', limit: 50 });
+         expect(desktop.fetchEmails).toHaveBeenCalledWith({ accountID: 1, mailbox: 'Sent', limit: 25 });
       });
+   });
+
+   it('prefetches two following pages and reuses cached pages when navigating back', async () => {
+      const emails = generateSampleEmails(75).reverse();
+      const fetchEmails = vi.fn(
+         async (request: { limit?: number; beforeUID?: number }) =>
+            emails
+               .filter((email) => request.beforeUID === undefined || email.uid < request.beforeUID)
+               .slice(0, request.limit ?? 25),
+      );
+      const desktop = installDesktop({ fetchEmails });
+
+      renderMailPages();
+
+      await waitFor(() => expect(fetchEmails).toHaveBeenCalledTimes(3));
+      expect(fetchEmails).toHaveBeenNthCalledWith(1, { accountID: 1, mailbox: 'INBOX', limit: 25 });
+      expect(fetchEmails).toHaveBeenNthCalledWith(2, {
+         accountID: 1,
+         mailbox: 'INBOX',
+         limit: 25,
+         beforeUID: 51,
+      });
+      expect(fetchEmails).toHaveBeenNthCalledWith(3, {
+         accountID: 1,
+         mailbox: 'INBOX',
+         limit: 25,
+         beforeUID: 26,
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+      expect(await screen.findByText('Page 2')).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+      expect(await screen.findByText('Page 3')).toBeTruthy();
+      await waitFor(() => expect(fetchEmails).toHaveBeenCalledTimes(4));
+      fireEvent.click(screen.getByRole('button', { name: 'Previous' }));
+      expect(await screen.findByText('Page 2')).toBeTruthy();
+      expect(desktop.fetchEmails).toHaveBeenCalledTimes(4);
+   });
+
+   it('lets the user change the page size', async () => {
+      const desktop = installDesktop();
+
+      renderMailPages();
+      await waitFor(() => {
+         expect(desktop.fetchEmails).toHaveBeenCalledWith({ accountID: 1, mailbox: 'INBOX', limit: 25 });
+      });
+      await screen.findByRole('combobox', { name: 'Emails per page' });
+      fireEvent.change(screen.getByRole('combobox', { name: 'Emails per page' }), {
+         target: { value: '50' },
+      });
+
+      await waitFor(() => {
+         expect(desktop.fetchEmails).toHaveBeenCalledWith({ accountID: 1, mailbox: 'INBOX', limit: 50 });
+      });
+      expect((screen.getByRole('combobox', { name: 'Emails per page' }) as HTMLSelectElement).value).toBe('50');
    });
 });

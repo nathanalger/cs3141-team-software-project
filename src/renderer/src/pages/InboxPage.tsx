@@ -63,6 +63,54 @@ function normalizeEmails(emails: StoredEmail[]): StoredEmail[] {
    }));
 }
 
+type EmailPageCache = {
+   pages: Array<StoredEmail[] | undefined>;
+   pending: Map<number, Promise<void>>;
+};
+
+type EmailPageRequest = {
+   accountID: number;
+   mailbox: string;
+   pageSize: number;
+};
+
+async function ensureEmailPage(cache: EmailPageCache, pageIndex: number, request: EmailPageRequest): Promise<void> {
+   if (cache.pages[pageIndex] !== undefined) return;
+   const pending = cache.pending.get(pageIndex);
+   if (pending) return pending;
+
+   const load = (async () => {
+      if (pageIndex > 0) await ensureEmailPage(cache, pageIndex - 1, request);
+      if (cache.pages[pageIndex] !== undefined) return;
+
+      const previousPage = cache.pages[pageIndex - 1];
+      if (pageIndex > 0 && (!previousPage || previousPage.length < request.pageSize)) {
+         cache.pages[pageIndex] = [];
+         return;
+      }
+
+      const beforeUID = pageIndex > 0 ? previousPage?.[previousPage.length - 1]?.uid : undefined;
+      const fetched = await window.desktop.fetchEmails({
+         accountID: request.accountID,
+         mailbox: request.mailbox,
+         limit: request.pageSize,
+         ...(beforeUID !== undefined ? { beforeUID } : {}),
+      } satisfies FetchEmailsRequest);
+      cache.pages[pageIndex] = normalizeEmails(fetched);
+   })();
+   cache.pending.set(pageIndex, load);
+   try {
+      await load;
+   } finally {
+      if (cache.pending.get(pageIndex) === load) cache.pending.delete(pageIndex);
+   }
+}
+
+function pageHasNext(cache: EmailPageCache, pageIndex: number, pageSize: number): boolean {
+   const nextPage = cache.pages[pageIndex + 1];
+   return nextPage === undefined ? (cache.pages[pageIndex]?.length ?? 0) === pageSize : nextPage.length > 0;
+}
+
 function errorText(cause: unknown, fallback: string): string {
    return cause instanceof Error ? cause.message : fallback;
 }
@@ -76,9 +124,16 @@ const InboxPage = () => {
    const [selectedMailbox, setSelectedMailbox] = useState('INBOX');
    const [messages, setMessages] = useState<StoredEmail[]>([]);
    const [openedEmail, setOpenedEmail] = useState<StoredEmail | undefined>(undefined);
+   const [pageSize, setPageSize] = useState(25);
+   const [pageIndex, setPageIndex] = useState(0);
+   const [hasNextPage, setHasNextPage] = useState(false);
    const [loading, setLoading] = useState(false);
+   const [refreshVersion, setRefreshVersion] = useState(0);
+   const [, setCacheVersion] = useState(0);
    const [error, setError] = useState<string>();
+   const pageCaches = useRef(new Map<string, EmailPageCache>());
    const fetchRequestID = useRef(0);
+   const displayedPageIndex = useRef(0);
    const { values } = useSettings();
    const navigate = useNavigate();
 
@@ -91,6 +146,10 @@ const InboxPage = () => {
             setAccounts(loadedAccounts);
             const initialAccount = loadedAccounts.find((account) => account.isDefault) ?? loadedAccounts[0];
             setSelectedAccountID(initialAccount?.accountID);
+            if (initialAccount) {
+               setLoading(true);
+               setMailboxesLoading(true);
+            }
          })
          .catch((cause: unknown) => {
             if (active) setError(errorText(cause, 'Unable to load email accounts.'));
@@ -104,16 +163,9 @@ const InboxPage = () => {
    }, []);
 
    useEffect(() => {
-      if (selectedAccountID === undefined) {
-         setMailboxes([INBOX_FALLBACK]);
-         setSelectedMailbox('INBOX');
-         return;
-      }
+      if (selectedAccountID === undefined) return;
 
       let active = true;
-      setMailboxesLoading(true);
-      setMailboxes([INBOX_FALLBACK]);
-      setSelectedMailbox('INBOX');
       window.desktop
          .listMailboxes(selectedAccountID)
          .then((loadedMailboxes) => {
@@ -140,43 +192,131 @@ const InboxPage = () => {
       };
    }, [selectedAccountID]);
 
-   const loadInbox = useCallback(async () => {
-      if (selectedAccountID === undefined) {
-         setMessages([]);
-         return;
-      }
+   const cacheKey = selectedAccountID === undefined ? undefined : `${selectedAccountID}:${selectedMailbox}:${pageSize}`;
+
+   const loadInbox = useCallback(() => {
+      if (cacheKey) pageCaches.current.delete(cacheKey);
+      setPageIndex(0);
+      displayedPageIndex.current = 0;
+      setHasNextPage(false);
+      setMessages([]);
+      setError(undefined);
+      setLoading(true);
+      setRefreshVersion((version) => version + 1);
+   }, [cacheKey]);
+
+   useEffect(() => {
+      if (accountsLoading) return;
       const requestID = ++fetchRequestID.current;
+      if (selectedAccountID === undefined || cacheKey === undefined) return;
+
+      let cache = pageCaches.current.get(cacheKey);
+      if (!cache) {
+         cache = { pages: [], pending: new Map() };
+         pageCaches.current.set(cacheKey, cache);
+      }
+      const activeCache = cache;
+      const request = { accountID: selectedAccountID, mailbox: selectedMailbox, pageSize };
+      void ensureEmailPage(activeCache, 0, request)
+         .then(() => {
+            if (requestID !== fetchRequestID.current) return;
+            setMessages(activeCache.pages[0] ?? []);
+            setHasNextPage(pageHasNext(activeCache, 0, pageSize));
+            setCacheVersion((version) => version + 1);
+            void ensureEmailPage(activeCache, 2, request)
+               .then(() => {
+                  if (requestID === fetchRequestID.current) {
+                     setCacheVersion((version) => version + 1);
+                     if (displayedPageIndex.current === 0) {
+                        setHasNextPage(pageHasNext(activeCache, 0, pageSize));
+                     }
+                  }
+               })
+               .catch((cause: unknown) => {
+                  if (requestID === fetchRequestID.current) {
+                     setError(errorText(cause, `Unable to prefetch messages from ${selectedMailbox}.`));
+                  }
+               });
+         })
+         .catch((cause: unknown) => {
+            if (requestID === fetchRequestID.current) {
+               setError(errorText(cause, `Unable to fetch messages from ${selectedMailbox}.`));
+            }
+         })
+         .finally(() => {
+            if (requestID === fetchRequestID.current) setLoading(false);
+         });
+      return () => {
+         if (fetchRequestID.current === requestID) fetchRequestID.current += 1;
+      };
+   }, [accountsLoading, cacheKey, pageSize, refreshVersion, selectedAccountID, selectedMailbox]);
+
+   const goToPage = async (targetPage: number) => {
+      if (selectedAccountID === undefined || cacheKey === undefined || targetPage < 0) return;
+      const requestID = fetchRequestID.current;
+      let cache = pageCaches.current.get(cacheKey);
+      if (!cache) {
+         cache = { pages: [], pending: new Map() };
+         pageCaches.current.set(cacheKey, cache);
+      }
       setLoading(true);
       setError(undefined);
       try {
-         const request = {
+         await ensureEmailPage(cache, targetPage, {
             accountID: selectedAccountID,
             mailbox: selectedMailbox,
-            limit: 50,
-         } satisfies FetchEmailsRequest;
-         const fetched = await window.desktop.fetchEmails(request);
-         if (requestID === fetchRequestID.current) setMessages(normalizeEmails(fetched));
+            pageSize,
+         });
+         if (requestID !== fetchRequestID.current) return;
+         const page = cache.pages[targetPage] ?? [];
+         setCacheVersion((version) => version + 1);
+         if (page.length > 0) {
+            displayedPageIndex.current = targetPage;
+            setPageIndex(targetPage);
+            setMessages(page);
+            setHasNextPage(pageHasNext(cache, targetPage, pageSize));
+            void ensureEmailPage(cache, targetPage + 2, {
+               accountID: selectedAccountID,
+               mailbox: selectedMailbox,
+               pageSize,
+            })
+               .then(() => {
+                  if (requestID === fetchRequestID.current) {
+                     setCacheVersion((version) => version + 1);
+                     if (displayedPageIndex.current === targetPage) {
+                        setHasNextPage(pageHasNext(cache, targetPage, pageSize));
+                     }
+                  }
+               })
+               .catch((cause: unknown) => {
+                  if (requestID === fetchRequestID.current) {
+                     setError(errorText(cause, `Unable to prefetch messages from ${selectedMailbox}.`));
+                  }
+               });
+         } else {
+            setHasNextPage(false);
+         }
       } catch (cause) {
          if (requestID === fetchRequestID.current) {
             setError(errorText(cause, `Unable to fetch messages from ${selectedMailbox}.`));
-            setMessages([]);
          }
       } finally {
          if (requestID === fetchRequestID.current) setLoading(false);
       }
-   }, [selectedAccountID, selectedMailbox]);
-
-   useEffect(() => {
-      if (accountsLoading) return;
-      void loadInbox();
-   }, [accountsLoading, loadInbox]);
+   };
 
    const selectAccount = (accountID: number) => {
       setSelectedAccountID(accountID);
       setSelectedMailbox('INBOX');
+      setMailboxes([INBOX_FALLBACK]);
+      setMailboxesLoading(true);
       setOpenedEmail(undefined);
       setMessages([]);
       setError(undefined);
+      setPageIndex(0);
+      displayedPageIndex.current = 0;
+      setHasNextPage(false);
+      setLoading(true);
    };
 
    const selectMailbox = (mailbox: string) => {
@@ -184,6 +324,10 @@ const InboxPage = () => {
       setOpenedEmail(undefined);
       setMessages([]);
       setError(undefined);
+      setPageIndex(0);
+      displayedPageIndex.current = 0;
+      setHasNextPage(false);
+      setLoading(true);
    };
 
    const showPreview = values[getSettingKey('inbox', 'message-list', 'show-preview')] !== false;
@@ -226,12 +370,7 @@ const InboxPage = () => {
                >
                   Compose
                </Button>
-               <Button
-                  variant="outlined"
-                  onClick={() => void loadInbox()}
-                  loading={loading}
-                  disabled={!selectedAccount}
-               >
+               <Button variant="outlined" onClick={loadInbox} loading={loading} disabled={!selectedAccount}>
                   Refresh
                </Button>
             </Box>
@@ -283,7 +422,7 @@ const InboxPage = () => {
                )}
 
                <Box sx={{ flex: 1, minWidth: 0 }}>
-                  {loading && messages.length === 0 ? (
+                  {(accountsLoading || loading) && messages.length === 0 ? (
                      <Box sx={{ display: 'flex', justifyContent: 'center', p: 4 }}>
                         <CircularProgress />
                      </Box>
@@ -291,9 +430,46 @@ const InboxPage = () => {
                      <EmailRenderer email={openedEmail} onBack={() => setOpenedEmail(undefined)} />
                   ) : (
                      <>
-                        <Typography level="title-md" sx={{ mb: 1 }}>
-                           {selectedMailboxInfo ? mailboxLabel(selectedMailboxInfo) : selectedMailbox}
-                        </Typography>
+                        <Box
+                           sx={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 1,
+                              mb: 1,
+                              flexWrap: 'wrap',
+                           }}
+                        >
+                           <Typography level="title-md" sx={{ flex: 1 }}>
+                              {selectedMailboxInfo ? mailboxLabel(selectedMailboxInfo) : selectedMailbox}
+                           </Typography>
+                           <Typography level="body-sm">Emails per page</Typography>
+                           <select
+                              aria-label="Emails per page"
+                              value={pageSize}
+                              onChange={(event) => {
+                                 setPageSize(Number(event.target.value));
+                                 setPageIndex(0);
+                                 displayedPageIndex.current = 0;
+                                 setHasNextPage(false);
+                                 setMessages([]);
+                                 setLoading(true);
+                                 setError(undefined);
+                              }}
+                              style={{
+                                 padding: '6px 8px',
+                                 borderRadius: 8,
+                                 border: '1px solid var(--joy-palette-neutral-outlinedBorder)',
+                                 background: 'var(--joy-palette-background-surface)',
+                                 color: 'var(--joy-palette-text-primary)',
+                              }}
+                           >
+                              {[10, 25, 50, 100].map((size) => (
+                                 <option key={size} value={size}>
+                                    {size}
+                                 </option>
+                              ))}
+                           </select>
+                        </Box>
                         <EmailGrid
                            key={`${selectedAccountID ?? 'none'}:${selectedMailbox}`}
                            messages={messages}
@@ -301,6 +477,25 @@ const InboxPage = () => {
                            showPreview={showPreview}
                            showReceivedDate={showReceivedDate}
                         />
+                        <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: 1, mt: 2 }}>
+                           <Button
+                              size="sm"
+                              variant="outlined"
+                              disabled={pageIndex === 0 || loading}
+                              onClick={() => void goToPage(pageIndex - 1)}
+                           >
+                              Previous
+                           </Button>
+                           <Typography level="body-sm">Page {pageIndex + 1}</Typography>
+                           <Button
+                              size="sm"
+                              variant="outlined"
+                              disabled={!hasNextPage || loading}
+                              onClick={() => void goToPage(pageIndex + 1)}
+                           >
+                              Next
+                           </Button>
+                        </Box>
                      </>
                   )}
                </Box>
