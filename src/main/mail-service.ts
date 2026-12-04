@@ -8,6 +8,8 @@ import type {
    MailConnectionResult,
    MailConnectionStatus,
    MailboxInfo,
+   MailboxSyncRequest,
+   MailboxSyncState,
    SendEmailRequest,
    SendEmailResult,
 } from '../shared/email';
@@ -147,6 +149,40 @@ export async function listMailboxes(accountID?: number): Promise<MailboxInfo[]> 
          if (connected) await client.logout();
       } finally {
          client.close();
+      }
+   }
+}
+
+export async function getMailboxSyncState(request: MailboxSyncRequest): Promise<MailboxSyncState> {
+   const account = new AccountDao().getForMailOperations(request.accountID);
+   if (!account.imapPassword) throw new Error(`No IMAP password is stored for ${account.email}.`);
+
+   const mailbox = request.mailbox.trim() || 'INBOX';
+   const client = createImapClient(account);
+   let connected = false;
+   let lock: Awaited<ReturnType<ImapFlow['getMailboxLock']>> | undefined;
+   try {
+      await client.connect();
+      connected = true;
+      lock = await client.getMailboxLock(mailbox, { readOnly: true });
+      const state = client.mailbox;
+      if (!state) throw new Error(`The ${mailbox} mailbox could not be opened.`);
+
+      return {
+         uidValidity: Number(state.uidValidity),
+         uidNext: state.uidNext,
+         exists: state.exists,
+         ...(state.highestModseq !== undefined ? { highestModseq: state.highestModseq.toString() } : {}),
+      };
+   } finally {
+      try {
+         lock?.release();
+      } finally {
+         try {
+            if (connected) await client.logout();
+         } finally {
+            client.close();
+         }
       }
    }
 }

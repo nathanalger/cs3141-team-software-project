@@ -1,4 +1,5 @@
 import { Box, Button, Divider, Typography, useColorScheme } from '@mui/joy';
+import { useEffect, useRef } from 'react';
 import interRegular from '@fontsource/inter/files/inter-latin-400-normal.woff2?inline';
 import type { StoredEmail } from '../../../types/email';
 import { ArrowBack } from '@mui/icons-material';
@@ -8,6 +9,7 @@ const formatAddresses = (addresses: StoredEmail['message']['from']) =>
 
 const EmailRenderer = ({ email, onBack }: { email: StoredEmail; onBack: () => void }) => {
    const { message } = email;
+   const htmlFrame = useRef<HTMLIFrameElement>(null);
    const { mode, systemMode } = useColorScheme();
    const colorScheme = mode === 'system' ? systemMode : mode;
    const rootStyle = getComputedStyle(document.documentElement);
@@ -31,6 +33,42 @@ const EmailRenderer = ({ email, onBack }: { email: StoredEmail; onBack: () => vo
          }
       </style></head><body>${message.html}</body></html>`
       : undefined;
+
+   useEffect(() => {
+      const iframe = htmlFrame.current;
+      if (!iframe || !htmlDocument) return;
+
+      let resizeObserver: ResizeObserver | undefined;
+      const syncHeight = () => {
+         const frameDocument = iframe.contentDocument;
+         if (!frameDocument) return;
+
+         resizeObserver?.disconnect();
+         const resize = () => {
+            const body = frameDocument.body;
+            const documentElement = frameDocument.documentElement;
+            const contentHeight = Math.max(
+               body?.scrollHeight ?? 0,
+               body?.offsetHeight ?? 0,
+               documentElement.scrollHeight,
+               documentElement.offsetHeight,
+            );
+            iframe.style.height = `${Math.max(400, contentHeight)}px`;
+         };
+
+         resize();
+         resizeObserver = new ResizeObserver(resize);
+         resizeObserver.observe(frameDocument.documentElement);
+         if (frameDocument.body) resizeObserver.observe(frameDocument.body);
+      };
+
+      iframe.addEventListener('load', syncHeight);
+      syncHeight();
+      return () => {
+         iframe.removeEventListener('load', syncHeight);
+         resizeObserver?.disconnect();
+      };
+   }, [htmlDocument]);
 
    return (
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
@@ -74,8 +112,9 @@ const EmailRenderer = ({ email, onBack }: { email: StoredEmail; onBack: () => vo
          {htmlDocument ? (
             <Box
                component="iframe"
+               ref={htmlFrame}
                title={`Email body: ${message.subject || 'No subject'}`}
-               sandbox=""
+               sandbox="allow-same-origin"
                srcDoc={htmlDocument}
                sx={{
                   width: '100%',
