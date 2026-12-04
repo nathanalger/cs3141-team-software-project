@@ -74,6 +74,17 @@ type EmailPageRequest = {
    pageSize: number;
 };
 
+const emailPageCaches = new WeakMap<Window['desktop'], Map<string, EmailPageCache>>();
+
+function getEmailPageCaches(): Map<string, EmailPageCache> {
+   let caches = emailPageCaches.get(window.desktop);
+   if (!caches) {
+      caches = new Map();
+      emailPageCaches.set(window.desktop, caches);
+   }
+   return caches;
+}
+
 async function ensureEmailPage(cache: EmailPageCache, pageIndex: number, request: EmailPageRequest): Promise<void> {
    if (cache.pages[pageIndex] !== undefined) return;
    const pending = cache.pending.get(pageIndex);
@@ -131,7 +142,6 @@ const InboxPage = () => {
    const [refreshVersion, setRefreshVersion] = useState(0);
    const [, setCacheVersion] = useState(0);
    const [error, setError] = useState<string>();
-   const pageCaches = useRef(new Map<string, EmailPageCache>());
    const fetchRequestID = useRef(0);
    const displayedPageIndex = useRef(0);
    const { values } = useSettings();
@@ -195,7 +205,7 @@ const InboxPage = () => {
    const cacheKey = selectedAccountID === undefined ? undefined : `${selectedAccountID}:${selectedMailbox}:${pageSize}`;
 
    const loadInbox = useCallback(() => {
-      if (cacheKey) pageCaches.current.delete(cacheKey);
+      if (cacheKey) getEmailPageCaches().delete(cacheKey);
       setPageIndex(0);
       displayedPageIndex.current = 0;
       setHasNextPage(false);
@@ -210,10 +220,10 @@ const InboxPage = () => {
       const requestID = ++fetchRequestID.current;
       if (selectedAccountID === undefined || cacheKey === undefined) return;
 
-      let cache = pageCaches.current.get(cacheKey);
+      let cache = getEmailPageCaches().get(cacheKey);
       if (!cache) {
          cache = { pages: [], pending: new Map() };
-         pageCaches.current.set(cacheKey, cache);
+         getEmailPageCaches().set(cacheKey, cache);
       }
       const activeCache = cache;
       const request = { accountID: selectedAccountID, mailbox: selectedMailbox, pageSize };
@@ -254,10 +264,10 @@ const InboxPage = () => {
    const goToPage = async (targetPage: number) => {
       if (selectedAccountID === undefined || cacheKey === undefined || targetPage < 0) return;
       const requestID = fetchRequestID.current;
-      let cache = pageCaches.current.get(cacheKey);
+      let cache = getEmailPageCaches().get(cacheKey);
       if (!cache) {
          cache = { pages: [], pending: new Map() };
-         pageCaches.current.set(cacheKey, cache);
+         getEmailPageCaches().set(cacheKey, cache);
       }
       setLoading(true);
       setError(undefined);

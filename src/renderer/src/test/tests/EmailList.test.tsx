@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { generateSampleEmails } from '../../../../types/email';
 import type { Account, MailboxInfo } from '../../../../shared/email';
 import InboxPage from '../../pages/InboxPage';
@@ -69,6 +69,32 @@ function renderMailPages() {
          <Routes>
             <Route path="/inbox" element={<InboxPage />} />
             <Route path="/inbox/compose" element={<ComposePage />} />
+         </Routes>
+      </MemoryRouter>,
+   );
+}
+
+function InboxWithLeaveButton() {
+   const navigate = useNavigate();
+   return (
+      <>
+         <button onClick={() => navigate('/away')}>Leave inbox</button>
+         <InboxPage />
+      </>
+   );
+}
+
+function ReturnToInboxButton() {
+   const navigate = useNavigate();
+   return <button onClick={() => navigate('/inbox')}>Return to inbox</button>;
+}
+
+function renderInboxWithNavigation() {
+   return render(
+      <MemoryRouter initialEntries={['/inbox']}>
+         <Routes>
+            <Route path="/inbox" element={<InboxWithLeaveButton />} />
+            <Route path="/away" element={<ReturnToInboxButton />} />
          </Routes>
       </MemoryRouter>,
    );
@@ -172,5 +198,25 @@ describe('InboxPage', () => {
          expect(desktop.fetchEmails).toHaveBeenCalledWith({ accountID: 1, mailbox: 'INBOX', limit: 50 });
       });
       expect((screen.getByRole('combobox', { name: 'Emails per page' }) as HTMLSelectElement).value).toBe('50');
+   });
+
+   it('keeps loaded pages in memory when the inbox route unmounts', async () => {
+      const emails = generateSampleEmails(75).reverse();
+      const fetchEmails = vi.fn(
+         async (request: { limit?: number; beforeUID?: number }) =>
+            emails
+               .filter((email) => request.beforeUID === undefined || email.uid < request.beforeUID)
+               .slice(0, request.limit ?? 25),
+      );
+      const desktop = installDesktop({ fetchEmails });
+
+      renderInboxWithNavigation();
+      await waitFor(() => expect(fetchEmails).toHaveBeenCalledTimes(3));
+
+      fireEvent.click(screen.getByRole('button', { name: 'Leave inbox' }));
+      fireEvent.click(await screen.findByRole('button', { name: 'Return to inbox' }));
+
+      expect(await screen.findByText('Page 1')).toBeTruthy();
+      expect(desktop.fetchEmails).toHaveBeenCalledTimes(3);
    });
 });
