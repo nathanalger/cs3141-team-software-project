@@ -71,6 +71,18 @@ export interface MailboxInfo {
    flags: string[];
 }
 
+export interface MailboxSyncRequest {
+   accountID?: number;
+   mailbox: string;
+}
+
+export interface MailboxSyncState {
+   uidValidity: number;
+   uidNext: number;
+   exists: number;
+   highestModseq?: string;
+}
+
 export interface FetchEmailsRequest {
    accountID?: number;
    mailbox?: string;

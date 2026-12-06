@@ -6,6 +6,8 @@ import type {
    AccountUpdateInput,
    FetchEmailsRequest,
    MailboxInfo,
+   MailboxSyncRequest,
+   MailboxSyncState,
    MailConnectionResult,
    SendEmailRequest,
    SendEmailResult,
@@ -24,6 +26,7 @@ declare global {
          setSetting: (key: string, value: SettingValue) => Promise<SettingsValues>;
          testMailConnections: () => Promise<MailConnectionResult>;
          listMailboxes: (accountID?: number) => Promise<MailboxInfo[]>;
+         getMailboxSyncState: (request: MailboxSyncRequest) => Promise<MailboxSyncState>;
          fetchEmails: (request?: FetchEmailsRequest) => Promise<StoredEmail[]>;
          sendEmail: (request: SendEmailRequest) => Promise<SendEmailResult>;
          getAccounts: () => Promise<Account[]>;

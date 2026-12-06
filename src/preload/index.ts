@@ -5,6 +5,8 @@ import type {
    AccountUpdateInput,
    FetchEmailsRequest,
    MailboxInfo,
+   MailboxSyncRequest,
+   MailboxSyncState,
    SendEmailRequest,
    SendEmailResult,
 } from '../shared/email';
@@ -19,6 +21,8 @@ contextBridge.exposeInMainWorld('desktop', {
    testMailConnections: () => ipcRenderer.invoke('mail:test-connections'),
    listMailboxes: (accountID?: number): Promise<MailboxInfo[]> =>
       ipcRenderer.invoke('mail:list-mailboxes', accountID),
+   getMailboxSyncState: (request: MailboxSyncRequest): Promise<MailboxSyncState> =>
+      ipcRenderer.invoke('mail:get-sync-state', request),
    fetchEmails: (request?: FetchEmailsRequest): Promise<StoredEmail[]> =>
       ipcRenderer.invoke('mail:fetch-emails', request ?? {}),
    sendEmail: (request: SendEmailRequest): Promise<SendEmailResult> =>
