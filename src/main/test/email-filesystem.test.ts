@@ -57,4 +57,24 @@ describe('email filesystem', () => {
       await filesystem.removeFolderDir(folder)
       await expect(stat(join(userDataPath, 'mail', '1', '2'))).rejects.toMatchObject({ code: 'ENOENT' })
    })
+
+   it('writes attachments under the folder with sender-supplied names made safe', async () => {
+      filesystem.init()
+      const content = Buffer.from('attachment bytes')
+
+      const path = await filesystem.writeAttachment('1/2', 5, 0, '..\\..\\evil:name?.txt', content)
+
+      expect(path).toBe('attachments/5/0-evil_name_.txt')
+      expect(await readFile(join(userDataPath, 'mail', '1', '2', 'attachments', '5', '0-evil_name_.txt'))).toEqual(content)
+      await expect(filesystem.readAttachment('1/2', path)).resolves.toEqual(content)
+      expect(await filesystem.writeAttachment('1/2', 5, 1, '...', content)).toBe('attachments/5/1-attachment')
+   })
+
+   it('refuses attachment paths that resolve outside the mail root', () => {
+      filesystem.init()
+
+      expect(() => filesystem.resolveAttachmentPath('1/2', '../../../outside.txt')).toThrow('outside the mail store')
+      expect(filesystem.resolveAttachmentPath('1/2', 'attachments/5/0-a.txt'))
+         .toBe(join(userDataPath, 'mail', '1', '2', 'attachments', '5', '0-a.txt'))
+   })
 })

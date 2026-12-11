@@ -44,6 +44,7 @@ describe('database initialization', () => {
       expect(tables.map(({ name }) => name)).toEqual([
          'Accounts',
          'EmailAddresses',
+         'EmailAttachments',
          'EmailFolders',
          'Emails',
          'sqlite_sequence',

@@ -68,6 +68,14 @@ export interface EmailMessage {
    references: string[];
 }
 
+export interface EmailAttachment {
+   attachmentID: number;
+   fileName: string;
+   contentType: string;
+   size: number;
+   contentId?: string | null;
+}
+
 export interface StoredEmail {
    message: EmailMessage;
    mailbox: string;
@@ -76,6 +84,7 @@ export interface StoredEmail {
    flags: Set<string>;
    internalDate?: Date;
    size?: number;
+   attachments?: EmailAttachment[];
 }
 
 export interface OutgoingEmail {

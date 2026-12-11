@@ -17,7 +17,7 @@ import type { EmailMessage, StoredEmail } from '../types/email';
 import { AccountDao } from './dao/AccountDao';
 import { EmailDao } from './dao/EmailDao';
 import { EmailFolderDao, type EmailFolderRow } from './dao/EmailFolderDao';
-import { readEml, removeEml, removeFolderDir, writeEml } from './email-filesystem';
+import { readEml, removeEml, removeFolderDir, writeAttachment, writeEml } from './email-filesystem';
 
 
 const CONNECTION_TIMEOUT_MS = 10_000;
@@ -262,6 +262,15 @@ export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<Sto
                   if (!item.source) continue;
                   const fileName = await writeEml(folder.pathOnDisk, item.uid, item.source);
                   const parsed = await simpleParser(item.source);
+                  const attachments = await Promise.all(parsed.attachments.map(async (attachment, index) => ({
+                     fileName: attachment.filename || `attachment-${index + 1}`,
+                     contentType: attachment.contentType || 'application/octet-stream',
+                     size: attachment.size,
+                     ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
+                     pathOnDisk: await writeAttachment(
+                        folder.pathOnDisk, item.uid, index, attachment.filename || `attachment-${index + 1}`, attachment.content,
+                     ),
+                  })));
                   emailDao.insert({
                      folderID: folder.folderID,
                      uid: item.uid,
@@ -271,6 +280,7 @@ export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<Sto
                      ...(item.size !== undefined ? { size: item.size } : {}),
                      ...(parsed.text ? { snippet: parsed.text.slice(0, 200) } : {}),
                      hasAttach: parsed.attachments.length > 0,
+                     attachments,
                   });
                }
             }
@@ -289,6 +299,29 @@ export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<Sto
 
    // return the saved copies
    const rows = emailDao.listByFolder(folder.folderID, limit, beforeUID);
+
+   // Recover attachment metadata for messages that were cached
+   // before attachment extraction was implemented.
+   for (const row of rows) {
+      if (!row.hasAttach) continue;
+      if (emailDao.listAttachments(row.emailID).length > 0) continue;
+
+      const parsed = await simpleParser(await readEml(folder.pathOnDisk, row.fileName));
+      if (parsed.attachments.length === 0) continue;
+
+      const recoveredAttachments = await Promise.all(parsed.attachments.map(async (attachment, index) => {
+         const fileName = attachment.filename || `attachment-${index + 1}`;
+         return {
+            fileName,
+            contentType: attachment.contentType || 'application/octet-stream',
+            size: attachment.size,
+            ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
+            pathOnDisk: await writeAttachment(folder.pathOnDisk, row.uid, index, fileName, attachment.content),
+         };
+      }));
+      emailDao.addAttachments(row.emailID, recoveredAttachments);
+   }
+
    return Promise.all(rows.map(async (row): Promise<StoredEmail> => {
       const parsed = await simpleParser(await readEml(folder.pathOnDisk, row.fileName));
       const flags = new Set<string>();
@@ -301,9 +334,30 @@ export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<Sto
          uid: row.uid,
          uidValidity,
          flags,
+         attachments: emailDao.listAttachments(row.emailID),
          ...(row.size !== null ? { size: row.size } : {}),
       };
    }));
+}
+
+/** Synchronize every selectable mailbox for an account, downloading every message body
+ * into the local EML cache and reconciling server deletions/flags. */
+export async function syncAllMailboxes(accountID?: number): Promise<{ mailboxes: number; messages: number }> {
+   const mailboxes = await listMailboxes(accountID);
+   let messageCount = 0;
+   for (const mailbox of mailboxes) {
+      if (mailbox.flags.some((flag) => flag.toLowerCase() === '\\noselect')) continue;
+      let beforeUID: number | undefined;
+      while (true) {
+         const page = await fetchEmails({ accountID, mailbox: mailbox.path, limit: 200, ...(beforeUID ? { beforeUID } : {}) });
+         messageCount += page.length;
+         if (page.length < 200) break;
+         const lowestUID = Math.min(...page.map((email) => email.uid));
+         if (!Number.isFinite(lowestUID) || lowestUID <= 1 || lowestUID === beforeUID) break;
+         beforeUID = lowestUID;
+      }
+   }
+   return { mailboxes: mailboxes.length, messages: messageCount };
 }
 
 
@@ -346,19 +400,49 @@ export async function sendEmail(request: SendEmailRequest): Promise<SendEmailRes
       socketTimeout: CONNECTION_TIMEOUT_MS,
    });
 
+   const outgoingMessage = {
+      from: {
+         name: account.displayName || `${account.fName} ${account.lName}`,
+         address: account.email,
+      },
+      to: request.to,
+      ...(request.cc?.length ? { cc: request.cc } : {}),
+      ...(request.bcc?.length ? { bcc: request.bcc } : {}),
+      subject: request.subject,
+      text: request.text,
+      ...(request.html ? { html: request.html } : {}),
+   };
+
    try {
-      const result = await transporter.sendMail({
-         from: {
-            name: account.displayName || `${account.fName} ${account.lName}`,
-            address: account.email,
-         },
-         to: request.to,
-         ...(request.cc?.length ? { cc: request.cc } : {}),
-         ...(request.bcc?.length ? { bcc: request.bcc } : {}),
-         subject: request.subject,
-         text: request.text,
-         ...(request.html ? { html: request.html } : {}),
-      });
+      const result = await transporter.sendMail(outgoingMessage);
+      // SMTP delivery and IMAP Sent-folder storage are separate operations. Save a
+      // local copy on servers that expose a special-use Sent mailbox.
+      try {
+         const sentTransport = nodemailer.createTransport({ streamTransport: true, buffer: true, newline: 'unix' });
+         let rawMessage: Buffer | undefined;
+         try {
+            const rendered = await sentTransport.sendMail(outgoingMessage);
+            rawMessage = Buffer.isBuffer(rendered.message) ? rendered.message : undefined;
+         } finally {
+            sentTransport.close();
+         }
+         if (rawMessage) {
+            const imap = createImapClient(account);
+            let connected = false;
+            try {
+               await imap.connect();
+               connected = true;
+               const boxes = await imap.list();
+               const sentBox = boxes.find((box) => box.specialUse?.toLowerCase() === '\\sent')
+                  ?? boxes.find((box) => /^(sent|sent mail|sent items)$/i.test(box.name));
+               if (sentBox) await imap.append(sentBox.path, rawMessage, ['\\Seen']);
+            } finally {
+               try { if (connected) await imap.logout(); } finally { imap.close(); }
+            }
+         }
+      } catch (archiveError) {
+         console.warn('[mail] Message was sent, but its Sent-folder copy could not be archived:', archiveError);
+      }
       return { messageId: result.messageId };
    } finally {
       transporter.close();

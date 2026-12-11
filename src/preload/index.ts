@@ -27,6 +27,12 @@ contextBridge.exposeInMainWorld('desktop', {
       ipcRenderer.invoke('mail:fetch-emails', request ?? {}),
    sendEmail: (request: SendEmailRequest): Promise<SendEmailResult> =>
       ipcRenderer.invoke('mail:send-email', request),
+   getAttachmentPreview: (attachmentID: number): Promise<string> =>
+      ipcRenderer.invoke('mail:get-attachment-preview', attachmentID),
+   openAttachment: (attachmentID: number): Promise<void> =>
+      ipcRenderer.invoke('mail:open-attachment', attachmentID),
+   saveAttachment: (attachmentID: number): Promise<boolean> =>
+      ipcRenderer.invoke('mail:save-attachment', attachmentID),
    getAccounts: () => ipcRenderer.invoke('accounts:list'),
    createAccount: (account: AccountInput) => ipcRenderer.invoke('accounts:create', account),
    updateAccount: (account: AccountUpdateInput) => ipcRenderer.invoke('accounts:update', account),

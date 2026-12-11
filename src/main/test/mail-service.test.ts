@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
       storedUids: vi.fn(),
       insert: vi.fn(),
       listByFolder: vi.fn(),
+      listAttachments: vi.fn(),
+      addAttachments: vi.fn(),
    },
    folderDao: {
       getOrCreate: vi.fn(),
@@ -26,6 +28,7 @@ const mocks = vi.hoisted(() => ({
       getMailboxLock: vi.fn(),
       mailbox: undefined as unknown,
       fetchAll: vi.fn(),
+      append: vi.fn(),
    },
    lock: { release: vi.fn() },
    transporter: {
@@ -33,8 +36,14 @@ const mocks = vi.hoisted(() => ({
       verify: vi.fn(),
       close: vi.fn(),
    },
+   // in-memory transport used to render the copy saved to the Sent folder
+   streamTransporter: {
+      sendMail: vi.fn(),
+      close: vi.fn(),
+   },
    createTransport: vi.fn(),
    writeEml: vi.fn(),
+   writeAttachment: vi.fn(),
    readEml: vi.fn(),
    removeEml: vi.fn(),
    removeFolderDir: vi.fn(),
@@ -60,6 +69,7 @@ vi.mock('../email-filesystem', () => ({
    removeEml: mocks.removeEml,
    removeFolderDir: mocks.removeFolderDir,
    writeEml: mocks.writeEml,
+   writeAttachment: mocks.writeAttachment,
 }))
 
 import {
@@ -118,7 +128,10 @@ describe('mail service', () => {
       mocks.lock.release.mockReset()
       mocks.transporter.sendMail.mockResolvedValue({ messageId: '<sent@example.com>' })
       mocks.transporter.verify.mockResolvedValue(undefined)
-      mocks.createTransport.mockReturnValue(mocks.transporter)
+      mocks.streamTransporter.sendMail.mockResolvedValue({ message: Buffer.from('raw sent message') })
+      mocks.createTransport.mockImplementation((options: { streamTransport?: boolean }) =>
+         options.streamTransport ? mocks.streamTransporter : mocks.transporter)
+      mocks.imap.append.mockResolvedValue(undefined)
       mocks.writeEml.mockResolvedValue('1.eml')
       mocks.readEml.mockResolvedValue(Buffer.from('From: sender@example.com\r\n\r\nMessage body'))
       mocks.removeEml.mockResolvedValue(undefined)
@@ -127,6 +140,8 @@ describe('mail service', () => {
       mocks.emailDao.syncFolderState.mockReturnValue([])
       mocks.emailDao.storedUids.mockReturnValue(new Set<number>())
       mocks.emailDao.listByFolder.mockReturnValue([])
+      mocks.emailDao.listAttachments.mockReturnValue([])
+      mocks.writeAttachment.mockResolvedValue('attachments/1/0-file.txt')
    })
 
    it('rejects invalid outgoing message fields before opening an SMTP transport', async () => {
@@ -172,6 +187,100 @@ describe('mail service', () => {
          ...request,
       })
       expect(mocks.transporter.close).toHaveBeenCalledOnce()
+   })
+
+   it('appends a copy of a sent message to the Sent mailbox', async () => {
+      mocks.imap.list.mockResolvedValue([
+         { path: 'INBOX', name: 'INBOX', specialUse: '\\Inbox' },
+         { path: 'Sent Items', name: 'Sent Items', specialUse: '\\Sent' },
+      ])
+
+      await expect(sendEmail({
+         to: [{ address: 'to@example.com' }],
+         subject: 'Subject',
+         text: 'Body',
+      })).resolves.toEqual({ messageId: '<sent@example.com>' })
+      expect(mocks.imap.append).toHaveBeenCalledWith('Sent Items', Buffer.from('raw sent message'), ['\\Seen'])
+      expect(mocks.streamTransporter.close).toHaveBeenCalledOnce()
+      expect(mocks.imap.logout).toHaveBeenCalledOnce()
+      expect(mocks.imap.close).toHaveBeenCalledOnce()
+   })
+
+   it('still reports success when the Sent-folder copy cannot be saved', async () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      mocks.imap.connect.mockRejectedValueOnce(new Error('IMAP unavailable'))
+
+      await expect(sendEmail({
+         to: [{ address: 'to@example.com' }],
+         subject: 'Subject',
+         text: 'Body',
+      })).resolves.toEqual({ messageId: '<sent@example.com>' })
+      expect(mocks.imap.append).not.toHaveBeenCalled()
+      expect(mocks.imap.close).toHaveBeenCalledOnce()
+      expect(warn).toHaveBeenCalled()
+      warn.mockRestore()
+   })
+
+   it('stores attachments on download and returns their metadata', async () => {
+      const source = Buffer.from('raw message with attachment')
+      const content = Buffer.from('file body')
+      mocks.imap.mailbox = { delimiter: '/', uidValidity: 9, exists: 1 }
+      mocks.imap.fetchAll
+         .mockResolvedValueOnce([{ uid: 1, flags: new Set<string>() }])
+         .mockResolvedValueOnce([{ uid: 1, flags: new Set<string>(), size: 64, source }])
+      mocks.folderDao.getOrCreate.mockReturnValue({ folderID: 2, pathOnDisk: '1/2', uidValidity: 9 })
+      mocks.simpleParser.mockResolvedValue({
+         ...parsedMail,
+         attachments: [{ filename: 'logo.png', contentType: 'image/png', size: 9, contentId: '<logo>', content }],
+      })
+      mocks.writeAttachment.mockResolvedValue('attachments/1/0-logo.png')
+      mocks.emailDao.listByFolder.mockReturnValue([{
+         emailID: 5, uid: 1, fileName: '1.eml', size: 64, isRead: 0, isFlagged: 0, isAnswered: 0, hasAttach: 1,
+      }])
+      const metadata = { attachmentID: 3, fileName: 'logo.png', contentType: 'image/png', size: 9, contentId: '<logo>' }
+      mocks.emailDao.listAttachments.mockReturnValue([metadata])
+
+      const [email] = await fetchEmails()
+
+      expect(mocks.writeAttachment).toHaveBeenCalledWith('1/2', 1, 0, 'logo.png', content)
+      expect(mocks.emailDao.insert).toHaveBeenCalledWith(expect.objectContaining({
+         hasAttach: true,
+         attachments: [{
+            fileName: 'logo.png',
+            contentType: 'image/png',
+            size: 9,
+            contentId: '<logo>',
+            pathOnDisk: 'attachments/1/0-logo.png',
+         }],
+      }))
+      expect(mocks.emailDao.addAttachments).not.toHaveBeenCalled()
+      expect(email.attachments).toEqual([metadata])
+   })
+
+   it('recovers attachments for messages cached before attachments were stored', async () => {
+      const content = Buffer.from('report')
+      mocks.imap.mailbox = { delimiter: '/', uidValidity: 9, exists: 1 }
+      mocks.imap.fetchAll.mockResolvedValueOnce([{ uid: 4, flags: new Set<string>() }])
+      mocks.folderDao.getOrCreate.mockReturnValue({ folderID: 2, pathOnDisk: '1/2', uidValidity: 9 })
+      mocks.emailDao.storedUids.mockReturnValue(new Set([4]))
+      mocks.emailDao.listByFolder.mockReturnValue([{
+         emailID: 8, uid: 4, fileName: '4.eml', size: 10, isRead: 0, isFlagged: 0, isAnswered: 0, hasAttach: 1,
+      }])
+      mocks.simpleParser.mockResolvedValue({
+         ...parsedMail,
+         attachments: [{ filename: undefined, contentType: undefined, size: 6, content }],
+      })
+      mocks.writeAttachment.mockResolvedValue('attachments/4/0-attachment-1')
+
+      await fetchEmails()
+
+      expect(mocks.writeAttachment).toHaveBeenCalledWith('1/2', 4, 0, 'attachment-1', content)
+      expect(mocks.emailDao.addAttachments).toHaveBeenCalledWith(8, [{
+         fileName: 'attachment-1',
+         contentType: 'application/octet-stream',
+         size: 6,
+         pathOnDisk: 'attachments/4/0-attachment-1',
+      }])
    })
 
    it('closes the SMTP transport when sending fails and rejects incomplete SMTP configuration', async () => {
@@ -272,12 +381,14 @@ describe('mail service', () => {
          lastSeenUID: 0,
       })
       mocks.emailDao.listByFolder.mockReturnValue([{
+         emailID: 5,
          uid: 1,
          fileName: '1.eml',
          size: 42,
          isRead: 1,
          isFlagged: 0,
          isAnswered: 0,
+         hasAttach: 0,
       }])
 
       await expect(fetchEmails()).resolves.toEqual([{
@@ -299,6 +410,7 @@ describe('mail service', () => {
          uid: 1,
          uidValidity: 9,
          flags: new Set(['\\Seen']),
+         attachments: [],
          size: 42,
       }])
       expect(mocks.emailDao.insert).toHaveBeenCalledWith(expect.objectContaining({
@@ -309,6 +421,7 @@ describe('mail service', () => {
          size: 42,
          snippet: 'Message body',
          hasAttach: false,
+         attachments: [],
       }))
       expect(mocks.folderDao.markSynced).toHaveBeenCalledWith(2, 1)
       expect(mocks.lock.release).toHaveBeenCalledOnce()
