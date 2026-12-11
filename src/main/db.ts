@@ -126,6 +126,20 @@ function seedDB() {
 
          CREATE INDEX IF NOT EXISTS idx_EmailAddresses_address ON EmailAddresses(address, kind);
       `)
+
+      db.exec(`
+         CREATE TABLE IF NOT EXISTS EmailAttachments (
+            attachmentID  INTEGER PRIMARY KEY AUTOINCREMENT,
+            emailID       INTEGER NOT NULL REFERENCES Emails(emailID) ON DELETE CASCADE,
+            fileName      TEXT    NOT NULL,                -- original name shown in the UI
+            contentType   TEXT    NOT NULL,
+            size          INTEGER NOT NULL,
+            contentId     TEXT,                            -- Content-ID for inline (cid:) images
+            pathOnDisk    TEXT    NOT NULL                 -- relative to the folder's pathOnDisk
+         );
+
+         CREATE INDEX IF NOT EXISTS idx_EmailAttachments_emailID ON EmailAttachments(emailID);
+      `)
    } catch (error) {
       console.error('[db] Failed to seed Database:', error)
       throw error

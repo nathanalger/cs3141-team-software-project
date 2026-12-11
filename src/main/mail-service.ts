@@ -8,6 +8,8 @@ import type {
    MailConnectionResult,
    MailConnectionStatus,
    MailboxInfo,
+   MailboxSyncRequest,
+   MailboxSyncState,
    SendEmailRequest,
    SendEmailResult,
 } from '../shared/email';
@@ -151,6 +153,40 @@ export async function listMailboxes(accountID?: number): Promise<MailboxInfo[]> 
    }
 }
 
+export async function getMailboxSyncState(request: MailboxSyncRequest): Promise<MailboxSyncState> {
+   const account = new AccountDao().getForMailOperations(request.accountID);
+   if (!account.imapPassword) throw new Error(`No IMAP password is stored for ${account.email}.`);
+
+   const mailbox = request.mailbox.trim() || 'INBOX';
+   const client = createImapClient(account);
+   let connected = false;
+   let lock: Awaited<ReturnType<ImapFlow['getMailboxLock']>> | undefined;
+   try {
+      await client.connect();
+      connected = true;
+      lock = await client.getMailboxLock(mailbox, { readOnly: true });
+      const state = client.mailbox;
+      if (!state) throw new Error(`The ${mailbox} mailbox could not be opened.`);
+
+      return {
+         uidValidity: Number(state.uidValidity),
+         uidNext: state.uidNext,
+         exists: state.exists,
+         ...(state.highestModseq !== undefined ? { highestModseq: state.highestModseq.toString() } : {}),
+      };
+   } finally {
+      try {
+         lock?.release();
+      } finally {
+         try {
+            if (connected) await client.logout();
+         } finally {
+            client.close();
+         }
+      }
+   }
+}
+
 export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<StoredEmail[]> {
    const account = new AccountDao().getForMailOperations(request.accountID);
    if (!account.imapPassword) throw new Error(`No IMAP password is stored for ${account.email}.`);
@@ -248,52 +284,6 @@ export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<Sto
                   });
                }
             }
-            const cachedRows = emailDao.listByFolder(
-               folder.folderID,
-               limit,
-               beforeUID,
-            );
-
-            for (const row of cachedRows) {
-               if (!row.hasAttach) continue;
-
-               const existingAttachments = emailDao.listAttachments(row.emailID);
-
-               // Attachments already exist in the database.
-               if (existingAttachments.length > 0) continue;
-
-               const cachedSource = await readEml(folder.pathOnDisk, row.fileName);
-               const parsedCached = await simpleParser(cachedSource);
-
-               if (parsedCached.attachments.length === 0) continue;
-
-               const recoveredAttachments = await Promise.all(
-                  parsedCached.attachments.map(async (attachment, index) => {
-                     const fileName =
-                        attachment.filename || `attachment-${index + 1}`;
-
-                     return {
-                        fileName,
-                        contentType:
-                           attachment.contentType || 'application/octet-stream',
-                        size: attachment.size,
-                        ...(attachment.contentId
-                           ? { contentId: attachment.contentId }
-                           : {}),
-                        pathOnDisk: await writeAttachment(
-                           folder.pathOnDisk,
-                           row.uid,
-                           index,
-                           fileName,
-                           attachment.content,
-                        ),
-                     };
-                  }),
-               );
-
-               emailDao.addAttachments(row.emailID, recoveredAttachments);
-            }
-
             if (!beforeUID) folderDao.markSynced(folder.folderID, uids[uids.length - 1]);
          }
       } finally {
@@ -308,87 +298,47 @@ export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<Sto
    }
 
    // return the saved copies
-   const rows = emailDao.listByFolder(
-      folder.folderID,
-      limit,
-      beforeUID,
-   );
+   const rows = emailDao.listByFolder(folder.folderID, limit, beforeUID);
 
    // Recover attachment metadata for messages that were cached
    // before attachment extraction was implemented.
    for (const row of rows) {
       if (!row.hasAttach) continue;
+      if (emailDao.listAttachments(row.emailID).length > 0) continue;
 
-      const existingAttachments = emailDao.listAttachments(
-         row.emailID,
-      );
-
-      if (existingAttachments.length > 0) continue;
-
-      const cachedSource = await readEml(
-         folder.pathOnDisk,
-         row.fileName,
-      );
-
-      const parsed = await simpleParser(cachedSource);
-
+      const parsed = await simpleParser(await readEml(folder.pathOnDisk, row.fileName));
       if (parsed.attachments.length === 0) continue;
 
-      const recoveredAttachments = await Promise.all(
-         parsed.attachments.map(async (attachment, index) => {
-            const fileName =
-               attachment.filename || `attachment-${index + 1}`;
-
-            return {
-               fileName,
-               contentType:
-                  attachment.contentType || 'application/octet-stream',
-               size: attachment.size,
-               ...(attachment.contentId
-                  ? { contentId: attachment.contentId }
-                  : {}),
-               pathOnDisk: await writeAttachment(
-                  folder.pathOnDisk,
-                  row.uid,
-                  index,
-                  fileName,
-                  attachment.content,
-               ),
-            };
-         }),
-      );
-
-      emailDao.addAttachments(
-         row.emailID,
-         recoveredAttachments,
-      );
+      const recoveredAttachments = await Promise.all(parsed.attachments.map(async (attachment, index) => {
+         const fileName = attachment.filename || `attachment-${index + 1}`;
+         return {
+            fileName,
+            contentType: attachment.contentType || 'application/octet-stream',
+            size: attachment.size,
+            ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
+            pathOnDisk: await writeAttachment(folder.pathOnDisk, row.uid, index, fileName, attachment.content),
+         };
+      }));
+      emailDao.addAttachments(row.emailID, recoveredAttachments);
    }
 
-   return Promise.all(
-      rows.map(async (row): Promise<StoredEmail> => {
-         const parsed = await simpleParser(
-            await readEml(folder.pathOnDisk, row.fileName),
-         );
-
-         const flags = new Set<string>();
-
-         if (row.isRead) flags.add('\\Seen');
-         if (row.isFlagged) flags.add('\\Flagged');
-         if (row.isAnswered) flags.add('\\Answered');
-
-         return {
-            message: toEmailMessage(parsed, row.uid),
-            mailbox,
-            uid: row.uid,
-            uidValidity,
-            flags,
-            attachments: emailDao.listAttachments(row.emailID),
-            ...(row.size !== null ? { size: row.size } : {}),
-         };
-      }),
-   );
+   return Promise.all(rows.map(async (row): Promise<StoredEmail> => {
+      const parsed = await simpleParser(await readEml(folder.pathOnDisk, row.fileName));
+      const flags = new Set<string>();
+      if (row.isRead) flags.add('\\Seen');
+      if (row.isFlagged) flags.add('\\Flagged');
+      if (row.isAnswered) flags.add('\\Answered');
+      return {
+         message: toEmailMessage(parsed, row.uid),
+         mailbox,
+         uid: row.uid,
+         uidValidity,
+         flags,
+         attachments: emailDao.listAttachments(row.emailID),
+         ...(row.size !== null ? { size: row.size } : {}),
+      };
+   }));
 }
-
 
 /** Synchronize every selectable mailbox for an account, downloading every message body
  * into the local EML cache and reconciling server deletions/flags. */
@@ -409,6 +359,7 @@ export async function syncAllMailboxes(accountID?: number): Promise<{ mailboxes:
    }
    return { mailboxes: mailboxes.length, messages: messageCount };
 }
+
 
 export async function sendEmail(request: SendEmailRequest): Promise<SendEmailResult> {
    if (!request || !Array.isArray(request.to) || request.to.length === 0 ||
