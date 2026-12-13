@@ -28,6 +28,19 @@ pnpm electron_fix
 
 For installing packages, use pnpm, _not deno_!
 
+
+## Offline Mode
+
+The desktop client is offline-first for previously synchronized mail:
+
+- Previously downloaded messages and their extracted attachments are read from the local SQLite/EML cache.
+- The mailbox list falls back to folders that have been synchronized before.
+- The application displays an offline banner when the operating system reports no network connection.
+- Messages composed and sent while offline are persisted in the local `OutgoingQueue` table. The main process retries the queue every 30 seconds while online and removes messages only after SMTP accepts them.
+- When connectivity returns, the inbox refreshes its current mailbox automatically.
+
+Only mail already downloaded to this device is available offline. The first synchronization of an account or folder, downloading new messages, and server-side mailbox changes require a connection. Outgoing messages remain queued until delivery can be attempted. The local cache and outgoing queue are stored in the app's user-data SQLite database; message bodies and attachments use the existing local mail-store directory.
+
 ## Appendix
 
 ### Jira Link

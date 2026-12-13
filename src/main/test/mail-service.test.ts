@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
    },
    folderDao: {
       getOrCreate: vi.fn(),
+      listForAccount: vi.fn(() => []),
       resetForUidValidity: vi.fn(),
       markSynced: vi.fn(),
    },
@@ -53,6 +54,7 @@ const mocks = vi.hoisted(() => ({
    simpleParser: vi.fn(),
 }))
 
+vi.mock('electron', () => ({ net: { isOnline: vi.fn(() => true) } }))
 vi.mock('nodemailer', () => ({ default: { createTransport: mocks.createTransport } }))
 vi.mock('imapflow', () => ({
    ImapFlow: vi.fn(function ImapFlowMock() { return mocks.imap }),
@@ -150,6 +152,23 @@ describe('mail service', () => {
       mocks.imap.messageDelete.mockResolvedValue(true)
       mocks.emailDao.deleteByUids.mockReturnValue([])
       mocks.removeAttachments.mockResolvedValue(undefined)
+   })
+
+   it('returns locally cached messages when IMAP is unavailable', async () => {
+      mocks.imap.connect.mockRejectedValueOnce(new Error('Network is unreachable'))
+      mocks.folderDao.getOrCreate.mockReturnValue({
+         folderID: 2,
+         accountID: 1,
+         serverPath: 'INBOX',
+         pathOnDisk: '1/2',
+         uidValidity: 9,
+         lastSeenUID: 4,
+      })
+
+      await expect(fetchEmails({ accountID: 1, mailbox: 'INBOX' })).resolves.toEqual([])
+      expect(mocks.folderDao.getOrCreate).toHaveBeenCalledWith(1, 'INBOX', '/')
+      expect(mocks.emailDao.listByFolder).toHaveBeenCalledWith(2, 50, undefined)
+      expect(mocks.imap.close).toHaveBeenCalledOnce()
    })
 
    it('rejects delete requests without a mailbox or valid UIDs before connecting', async () => {

@@ -1,4 +1,4 @@
-import { Box, IconButton, useColorScheme } from '@mui/joy';
+import { Alert, Box, IconButton, useColorScheme } from '@mui/joy';
 import Close from '@mui/icons-material/Close';
 import CropSquare from '@mui/icons-material/CropSquare';
 import FilterNone from '@mui/icons-material/FilterNone';
@@ -29,6 +29,17 @@ const MainWrapper = () => {
    const { mode, systemMode } = useColorScheme();
    const currentMode = mode === 'system' ? systemMode : mode;
    const [isMaximized, setIsMaximized] = useState(false);
+   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
+
+   useEffect(() => {
+      const updateOnlineStatus = () => setIsOnline(navigator.onLine);
+      window.addEventListener('online', updateOnlineStatus);
+      window.addEventListener('offline', updateOnlineStatus);
+      return () => {
+         window.removeEventListener('online', updateOnlineStatus);
+         window.removeEventListener('offline', updateOnlineStatus);
+      };
+   }, []);
 
    useEffect(() => {
       const desktop = window.desktop;
@@ -153,6 +164,11 @@ const MainWrapper = () => {
             {/* Left Bar */}
             <FunctionBar />
             <Box sx={{ ...MainWrapperSx, minWidth: 0, overflowY: 'auto' }}>
+               {!isOnline && (
+                  <Alert color="warning" variant="soft" sx={{ mb: 2 }}>
+                     You are offline. Showing locally cached emails. New messages cannot be downloaded, and outgoing emails will be queued until you reconnect.
+                  </Alert>
+               )}
                <ErrorCatch>
                   <Outlet />
                </ErrorCatch>
