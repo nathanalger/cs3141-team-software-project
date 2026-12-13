@@ -92,7 +92,11 @@ const ComposePage = () => {
             html: bodyHtml,
          };
          const result = await window.desktop.sendEmail(request);
-         setSendStatus(`Email sent successfully. Message ID: ${result.messageId}`);
+         setSendStatus(
+            result.queued
+               ? 'You are offline. This email has been saved and will be sent automatically when you reconnect.'
+               : `Email sent successfully. Message ID: ${result.messageId}`,
+         );
          setRecipients('');
          setCcRecipients('');
          setBccRecipients('');

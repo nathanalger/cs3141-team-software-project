@@ -38,6 +38,16 @@ export class EmailFolderDao extends BaseDao {
       });
    }
 
+
+   listForAccount(accountID: number): { path: string; name: string; delimiter: string }[] {
+      return this.db.prepare(`
+         SELECT serverPath AS path, folderName AS name, COALESCE(delimiter, '/') AS delimiter
+         FROM EmailFolders
+         WHERE accountID = ?
+         ORDER BY CASE WHEN role = 'inbox' THEN 0 ELSE 1 END, folderName COLLATE NOCASE
+      `).all(accountID) as { path: string; name: string; delimiter: string }[];
+   }
+
    resetForUidValidity(folderID: number, uidValidity: number): void {
       this.transaction(() => {
          this.db.prepare('DELETE FROM Emails WHERE folderID = ?').run(folderID);

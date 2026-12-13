@@ -47,6 +47,7 @@ describe('database initialization', () => {
          'EmailAttachments',
          'EmailFolders',
          'Emails',
+         'OutgoingQueue',
          'sqlite_sequence',
       ])
       expect(electron.once).toHaveBeenCalledWith('will-quit', expect.any(Function))

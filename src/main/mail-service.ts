@@ -1,4 +1,6 @@
 import nodemailer from 'nodemailer';
+import { net } from 'electron';
+import { getDb } from './db';
 import { ImapFlow } from 'imapflow';
 import { simpleParser, type ParsedMail } from 'mailparser';
 import type {
@@ -130,27 +132,36 @@ function toEmailMessage(parsed: Awaited<ReturnType<typeof simpleParser>>, uid: n
 
 export async function listMailboxes(accountID?: number): Promise<MailboxInfo[]> {
    const account = new AccountDao().getForMailOperations(accountID);
-   if (!account.imapPassword) throw new Error(`No IMAP password is stored for ${account.email}.`);
-
-   const client = createImapClient(account);
-   let connected = false;
    try {
-      await client.connect();
-      connected = true;
-      const mailboxes = await client.list();
-      return mailboxes.map((mailbox) => ({
-         path: mailbox.path,
-         name: mailbox.name,
-         delimiter: typeof mailbox.delimiter === 'string' ? mailbox.delimiter : '/',
-         ...(mailbox.specialUse ? { specialUse: mailbox.specialUse } : {}),
-         flags: [...mailbox.flags],
-      }));
-   } finally {
+      if (!account.imapPassword) throw new Error(`No IMAP password is stored for ${account.email}.`);
+      const client = createImapClient(account);
+      let connected = false;
       try {
-         if (connected) await client.logout();
+         await client.connect();
+         connected = true;
+         const mailboxes = await client.list();
+         return mailboxes.map((mailbox) => ({
+            path: mailbox.path,
+            name: mailbox.name,
+            delimiter: typeof mailbox.delimiter === 'string' ? mailbox.delimiter : '/',
+            ...(mailbox.specialUse ? { specialUse: mailbox.specialUse } : {}),
+            flags: [...mailbox.flags],
+         }));
       } finally {
-         client.close();
+         try {
+            if (connected) await client.logout();
+         } finally {
+            client.close();
+         }
       }
+   } catch (error) {
+      const cached = new EmailFolderDao().listForAccount(account.accountID);
+      if (cached.length === 0) throw error;
+      console.warn(`[mail] Using cached mailbox list for ${account.email}:`, errorMessage(error));
+      return cached.map((mailbox) => ({
+         ...mailbox,
+         flags: [],
+      }));
    }
 }
 
@@ -190,8 +201,6 @@ export async function getMailboxSyncState(request: MailboxSyncRequest): Promise<
 
 export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<StoredEmail[]> {
    const account = new AccountDao().getForMailOperations(request.accountID);
-   if (!account.imapPassword) throw new Error(`No IMAP password is stored for ${account.email}.`);
-
    const mailbox = request.mailbox?.trim() || 'INBOX';
    const limit = request.limit ?? 50;
    if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
@@ -211,6 +220,7 @@ export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<Sto
    const client = createImapClient(account);
    let connected = false;
    try {
+      if (!account.imapPassword) throw new Error(`No IMAP password is stored for ${account.email}.`);
       await client.connect();
       connected = true;
       const lock = await client.getMailboxLock(mailbox, { readOnly: true });
@@ -290,6 +300,12 @@ export async function fetchEmails(request: FetchEmailsRequest = {}): Promise<Sto
       } finally {
          lock.release();
       }
+   } catch (connectionError) {
+      // Offline-first behavior: fall back to the last fully downloaded local copy.
+      // A folder that has never been synchronized simply returns an empty page.
+      console.warn(`[mail] Using cached ${mailbox} messages for ${account.email}:`, errorMessage(connectionError));
+      folder = folderDao.getOrCreate(account.accountID, mailbox, '/');
+      uidValidity = folder.uidValidity ?? 0;
    } finally {
       try {
          if (connected) await client.logout();
@@ -374,8 +390,6 @@ export async function deleteEmails(request: DeleteEmailsRequest): Promise<void> 
    const uids = [...new Set(request.uids)];
 
    const account = new AccountDao().getForMailOperations(request.accountID);
-   if (!account.imapPassword) throw new Error(`No IMAP password is stored for ${account.email}.`);
-
    const client = createImapClient(account);
    let connected = false;
    let delimiter = '/';
@@ -406,6 +420,80 @@ export async function deleteEmails(request: DeleteEmailsRequest): Promise<void> 
    ]);
 }
 
+function isTransientNetworkError(error: unknown): boolean {
+   if (!error || typeof error !== 'object') return false;
+   const code = 'code' in error ? String(error.code).toUpperCase() : '';
+   return [
+      'ECONNECTION', 'ETIMEDOUT', 'ESOCKET', 'EHOSTUNREACH', 'EHOSTDOWN',
+      'ENETUNREACH', 'ENETDOWN', 'ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED',
+      'EAI_AGAIN', 'ENOTFOUND', 'EDNS', 'EPIPE',
+   ].includes(code);
+}
+
+function enqueueEmail(request: SendEmailRequest): SendEmailResult {
+   const accountID = request.accountID ?? new AccountDao().getForMailOperations().accountID;
+   const result = getDb().prepare(
+      'INSERT INTO OutgoingQueue (accountID, payload) VALUES (?, ?)',
+   ).run(accountID, JSON.stringify({ ...request, accountID }));
+   return { messageId: `queued-${Number(result.lastInsertRowid)}`, queued: true };
+}
+
+export function getQueuedEmailCount(): number {
+   const row = getDb().prepare('SELECT COUNT(*) AS count FROM OutgoingQueue').get() as { count: number };
+   return row.count;
+}
+
+/** Send queued messages in order when a connection is available. */
+export async function flushQueuedEmails(): Promise<number> {
+   if (!net.isOnline()) return getQueuedEmailCount();
+   const db = getDb();
+   const pending = db.prepare(
+      'SELECT queueID, payload FROM OutgoingQueue ORDER BY queueID',
+   ).all() as { queueID: number; payload: string }[];
+
+   for (const item of pending) {
+      try {
+         const request = JSON.parse(item.payload) as SendEmailRequest;
+         const account = new AccountDao().getForMailOperations(request.accountID);
+         if (!account.smtpHost) throw new Error(`No SMTP server is configured for ${account.email}.`);
+         if (account.smtpUser && !account.smtpPassword) {
+            throw new Error(`No SMTP password is stored for ${account.email}.`);
+         }
+         const transporter = nodemailer.createTransport({
+            host: account.smtpHost,
+            port: account.smtpPort,
+            secure: account.smtpSecurity === 'tls',
+            requireTLS: account.smtpSecurity === 'starttls',
+            ...(account.smtpUser ? { auth: { user: account.smtpUser, pass: account.smtpPassword ?? '' } } : {}),
+            tls: { rejectUnauthorized: true },
+            connectionTimeout: CONNECTION_TIMEOUT_MS,
+            greetingTimeout: CONNECTION_TIMEOUT_MS,
+            socketTimeout: CONNECTION_TIMEOUT_MS,
+         });
+         try {
+            await transporter.sendMail({
+               from: { name: account.displayName || `${account.fName} ${account.lName}`, address: account.email },
+               to: request.to,
+               ...(request.cc?.length ? { cc: request.cc } : {}),
+               ...(request.bcc?.length ? { bcc: request.bcc } : {}),
+               subject: request.subject,
+               text: request.text,
+               ...(request.html ? { html: request.html } : {}),
+            });
+         } finally {
+            transporter.close();
+         }
+         db.prepare('DELETE FROM OutgoingQueue WHERE queueID = ?').run(item.queueID);
+      } catch (error) {
+         db.prepare('UPDATE OutgoingQueue SET lastError = ? WHERE queueID = ?')
+            .run(errorMessage(error), item.queueID);
+         // Preserve ordering and avoid repeatedly hammering a failing server.
+         break;
+      }
+   }
+   return getQueuedEmailCount();
+}
+
 export async function sendEmail(request: SendEmailRequest): Promise<SendEmailResult> {
    if (!request || !Array.isArray(request.to) || request.to.length === 0 ||
       (request.cc !== undefined && !Array.isArray(request.cc)) ||
@@ -430,6 +518,8 @@ export async function sendEmail(request: SendEmailRequest): Promise<SendEmailRes
    if (account.smtpUser && !account.smtpPassword) {
       throw new Error(`No SMTP password is stored for ${account.email}.`);
    }
+
+   if (!net.isOnline()) return enqueueEmail({ ...request, accountID: account.accountID });
 
    const transporter = nodemailer.createTransport({
       host: account.smtpHost,
@@ -459,7 +549,15 @@ export async function sendEmail(request: SendEmailRequest): Promise<SendEmailRes
    };
 
    try {
-      const result = await transporter.sendMail(outgoingMessage);
+      let result: Awaited<ReturnType<typeof transporter.sendMail>>;
+      try {
+         result = await transporter.sendMail(outgoingMessage);
+      } catch (error) {
+         if (isTransientNetworkError(error)) {
+            return enqueueEmail({ ...request, accountID: account.accountID });
+         }
+         throw error;
+      }
       // SMTP delivery and IMAP Sent-folder storage are separate operations. Save a
       // local copy on servers that expose a special-use Sent mailbox.
       try {

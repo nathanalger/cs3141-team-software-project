@@ -3,7 +3,7 @@ import { app, BrowserWindow, ipcMain, Menu, nativeTheme, type IpcMainInvokeEvent
 import { join } from 'node:path';
 import * as config from '../config';
 import { readSettings, writeSetting } from './settings';
-import { deleteEmails, fetchEmails, getMailboxSyncState, listMailboxes, sendEmail, testMailConnections } from './mail-service';
+import { deleteEmails, fetchEmails, getMailboxSyncState, listMailboxes, sendEmail, testMailConnections, flushQueuedEmails } from './mail-service';
 import { init as initializeDatabase } from './db';
 import { AccountDao } from './dao/AccountDao';
 import { init as initMailStore } from './email-filesystem';
@@ -189,6 +189,13 @@ app.whenReady()
       initializeDatabase();
       initMailStore();
       createWindow();
+
+      // Retry locally queued outgoing messages while the app remains open.
+      void flushQueuedEmails().catch((error) => console.warn('[mail] Outbox retry failed:', error));
+      const outboxRetry = setInterval(() => {
+         void flushQueuedEmails().catch((error) => console.warn('[mail] Outbox retry failed:', error));
+      }, 30_000);
+      app.once('will-quit', () => clearInterval(outboxRetry));
 
       app.on('activate', () => {
          if (BrowserWindow.getAllWindows().length === 0) {

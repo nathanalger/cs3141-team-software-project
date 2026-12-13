@@ -474,9 +474,11 @@ const InboxPage = () => {
       };
       const timer = window.setInterval(handleFocus, MAILBOX_SYNC_TTL_MS);
       window.addEventListener('focus', handleFocus);
+      window.addEventListener('online', handleFocus);
       return () => {
          window.clearInterval(timer);
          window.removeEventListener('focus', handleFocus);
+         window.removeEventListener('online', handleFocus);
       };
    }, [checkMailboxForChanges, refreshStaleMailboxes, selectedAccountID]);
 

@@ -64,6 +64,15 @@ function seedDB() {
       migrateOptionalSmtp()
 
       db.exec(`
+         CREATE TABLE IF NOT EXISTS OutgoingQueue (
+            queueID       INTEGER PRIMARY KEY AUTOINCREMENT,
+            accountID     INTEGER NOT NULL REFERENCES Accounts(accountID) ON DELETE CASCADE,
+            payload       TEXT NOT NULL,
+            createdAt     TEXT NOT NULL DEFAULT (datetime('now')),
+            lastError     TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_OutgoingQueue_createdAt ON OutgoingQueue(createdAt);
+
          CREATE TABLE IF NOT EXISTS EmailFolders (
             folderID      INTEGER PRIMARY KEY AUTOINCREMENT,
             accountID     INTEGER NOT NULL REFERENCES Accounts(accountID) ON DELETE CASCADE,

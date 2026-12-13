@@ -109,6 +109,8 @@ export interface SendEmailRequest {
 
 export interface SendEmailResult {
    messageId: string;
+   /** True when saved locally and awaiting a network connection. */
+   queued?: boolean;
 }
 
 /** @deprecated Use Account instead. */
