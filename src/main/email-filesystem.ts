@@ -74,6 +74,11 @@ export async function writeAttachment(folderPath: string, uid: number, index: nu
    return relativePath
 }
 
+/** Removes every attachment stored for one message UID. */
+export async function removeAttachments(folderPath: string, uid: number) {
+   await rm(join(resolveInMailRoot(folderPath), 'attachments', String(uid)), { recursive: true, force: true })
+}
+
 /** Absolute path of a stored attachment, refusing anything outside the mail root. */
 export function resolveAttachmentPath(folderPath: string, attachmentPath: string) {
    const root = resolve(getMailRoot())

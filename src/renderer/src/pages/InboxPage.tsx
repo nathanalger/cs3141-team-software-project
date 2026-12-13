@@ -14,6 +14,7 @@ import { useSettings } from '../hooks/useSettings';
 import Section from '../components/Section';
 import { getSettingKey } from '../../../types/settings';
 import PageWrapper from '../architecture/PageWrapper';
+import AppModal from '../components/AppModal';
 
 const INBOX_FALLBACK: MailboxInfo = {
    path: 'INBOX',
@@ -275,6 +276,8 @@ const InboxPage = () => {
    const [refreshVersion, setRefreshVersion] = useState(0);
    const [, setCacheVersion] = useState(0);
    const [error, setError] = useState<string>();
+   const [emailsToDelete, setEmailsToDelete] = useState<StoredEmail[]>();
+   const [deleting, setDeleting] = useState(false);
    const fetchRequestID = useRef(0);
    const displayedPageIndex = useRef(0);
    const { values } = useSettings();
@@ -519,7 +522,12 @@ const InboxPage = () => {
                      setError(errorText(cause, `Unable to prefetch messages from ${selectedMailbox}.`));
                   }
                });
+         } else if (targetPage > 0 && targetPage === displayedPageIndex.current) {
+            // the page being shown emptied out (e.g. after a delete), so step back one
+            setLoading(false);
+            await goToPage(targetPage - 1);
          } else {
+            if (targetPage === displayedPageIndex.current) setMessages(page);
             setHasNextPage(false);
          }
       } catch (cause) {
@@ -528,6 +536,34 @@ const InboxPage = () => {
          }
       } finally {
          if (requestID === fetchRequestID.current) setLoading(false);
+      }
+   };
+
+   const deleteEmails = async (emails: StoredEmail[]) => {
+      if (selectedAccountID === undefined || emails.length === 0) return;
+      setDeleting(true);
+      setError(undefined);
+      try {
+         await window.desktop.deleteEmails({
+            accountID: selectedAccountID,
+            mailbox: selectedMailbox,
+            uids: emails.map((email) => email.uid),
+         });
+         const deletedUids = new Set(emails.map((email) => email.uid));
+         if (openedEmail && deletedUids.has(openedEmail.uid)) setOpenedEmail(undefined);
+         setMessages((current) => current.filter((email) => !deletedUids.has(email.uid)));
+
+         // Page boundaries shift after a delete, so drop this folder's cached pages and reload the current one.
+         const cache = getRendererCache();
+         clearMailboxEmailPages(cache, selectedAccountID, selectedMailbox);
+         cache.mailboxSyncStates.delete(mailboxSyncKey(selectedAccountID, selectedMailbox));
+         setEmailsToDelete(undefined);
+         void goToPage(displayedPageIndex.current);
+      } catch (cause) {
+         setEmailsToDelete(undefined);
+         setError(errorText(cause, 'Unable to delete the selected email(s).'));
+      } finally {
+         setDeleting(false);
       }
    };
 
@@ -662,7 +698,11 @@ const InboxPage = () => {
                         <CircularProgress />
                      </Box>
                   ) : openedEmail ? (
-                     <EmailRenderer email={openedEmail} onBack={() => setOpenedEmail(undefined)} />
+                     <EmailRenderer
+                        email={openedEmail}
+                        onBack={() => setOpenedEmail(undefined)}
+                        onDelete={() => setEmailsToDelete([openedEmail])}
+                     />
                   ) : (
                      <>
                         <Box
@@ -716,6 +756,7 @@ const InboxPage = () => {
                            key={`${selectedAccountID ?? 'none'}:${selectedMailbox}`}
                            messages={messages}
                            onClick={setOpenedEmail}
+                           onDelete={setEmailsToDelete}
                            showPreview={showPreview}
                            showReceivedDate={showReceivedDate}
                         />
@@ -743,6 +784,36 @@ const InboxPage = () => {
                </Box>
             </Box>
          </Section>
+         <AppModal
+            open={emailsToDelete !== undefined}
+            onClose={() => {
+               if (!deleting) setEmailsToDelete(undefined);
+            }}
+            title={emailsToDelete?.length === 1 ? 'Delete email?' : `Delete ${emailsToDelete?.length ?? 0} emails?`}
+            actions={
+               <>
+                  <Button variant="plain" color="neutral" disabled={deleting} onClick={() => setEmailsToDelete(undefined)}>
+                     Cancel
+                  </Button>
+                  <Button
+                     color="danger"
+                     loading={deleting}
+                     onClick={() => {
+                        if (emailsToDelete) void deleteEmails(emailsToDelete);
+                     }}
+                  >
+                     Delete permanently
+                  </Button>
+               </>
+            }
+         >
+            <Typography>
+               {emailsToDelete?.length === 1
+                  ? `"${emailsToDelete[0].message.subject || '(No subject)'}" will be permanently deleted from the mail server.`
+                  : `These ${emailsToDelete?.length ?? 0} emails will be permanently deleted from the mail server.`}{' '}
+               This can't be undone.
+            </Typography>
+         </AppModal>
       </PageWrapper>
    );
 };

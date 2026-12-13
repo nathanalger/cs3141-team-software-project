@@ -40,6 +40,7 @@ describe('preload desktop bridge', () => {
       await desktop.listMailboxes(3)
       await desktop.fetchEmails()
       await desktop.sendEmail({} as never)
+      await desktop.deleteEmails({} as never)
       await desktop.getAttachmentPreview(7)
       await desktop.openAttachment(7)
       await desktop.saveAttachment(7)
@@ -59,6 +60,7 @@ describe('preload desktop bridge', () => {
          ['mail:list-mailboxes', 3],
          ['mail:fetch-emails', {}],
          ['mail:send-email', {}],
+         ['mail:delete-emails', {}],
          ['mail:get-attachment-preview', 7],
          ['mail:open-attachment', 7],
          ['mail:save-attachment', 7],

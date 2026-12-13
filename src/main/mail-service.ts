@@ -3,6 +3,7 @@ import { ImapFlow } from 'imapflow';
 import { simpleParser, type ParsedMail } from 'mailparser';
 import type {
    AccountCredentials,
+   DeleteEmailsRequest,
    EmailAddress,
    FetchEmailsRequest,
    MailConnectionResult,
@@ -17,7 +18,7 @@ import type { EmailMessage, StoredEmail } from '../types/email';
 import { AccountDao } from './dao/AccountDao';
 import { EmailDao } from './dao/EmailDao';
 import { EmailFolderDao, type EmailFolderRow } from './dao/EmailFolderDao';
-import { readEml, removeEml, removeFolderDir, writeAttachment, writeEml } from './email-filesystem';
+import { readEml, removeAttachments, removeEml, removeFolderDir, writeAttachment, writeEml } from './email-filesystem';
 
 
 const CONNECTION_TIMEOUT_MS = 10_000;
@@ -360,6 +361,50 @@ export async function syncAllMailboxes(accountID?: number): Promise<{ mailboxes:
    return { mailboxes: mailboxes.length, messages: messageCount };
 }
 
+
+/** Permanently deletes messages: flags them \Deleted and expunges them on the server,
+ * then removes the local rows, EML files and attachments. */
+export async function deleteEmails(request: DeleteEmailsRequest): Promise<void> {
+   const mailbox = typeof request?.mailbox === 'string' ? request.mailbox.trim() : '';
+   if (!mailbox) throw new Error('A mailbox is required.');
+   if (!Array.isArray(request.uids) || request.uids.length === 0 ||
+      !request.uids.every((uid) => Number.isInteger(uid) && uid > 0)) {
+      throw new Error('At least one valid message UID is required.');
+   }
+   const uids = [...new Set(request.uids)];
+
+   const account = new AccountDao().getForMailOperations(request.accountID);
+   if (!account.imapPassword) throw new Error(`No IMAP password is stored for ${account.email}.`);
+
+   const client = createImapClient(account);
+   let connected = false;
+   let delimiter = '/';
+   try {
+      await client.connect();
+      connected = true;
+      const lock = await client.getMailboxLock(mailbox);
+      try {
+         delimiter = client.mailbox ? client.mailbox.delimiter || '/' : '/';
+         const deleted = await client.messageDelete(uids, { uid: true });
+         if (!deleted) throw new Error(`The messages could not be deleted from ${mailbox}.`);
+      } finally {
+         lock.release();
+      }
+   } finally {
+      try {
+         if (connected) await client.logout();
+      } finally {
+         client.close();
+      }
+   }
+
+   const folder = new EmailFolderDao().getOrCreate(account.accountID, mailbox, delimiter);
+   const removedFiles = new EmailDao().deleteByUids(folder.folderID, uids);
+   await Promise.all([
+      ...removedFiles.map((fileName) => removeEml(folder.pathOnDisk, fileName)),
+      ...uids.map((uid) => removeAttachments(folder.pathOnDisk, uid)),
+   ]);
+}
 
 export async function sendEmail(request: SendEmailRequest): Promise<SendEmailResult> {
    if (!request || !Array.isArray(request.to) || request.to.length === 0 ||

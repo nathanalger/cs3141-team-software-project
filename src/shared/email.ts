@@ -91,6 +91,12 @@ export interface FetchEmailsRequest {
    beforeUID?: number;
 }
 
+export interface DeleteEmailsRequest {
+   accountID?: number;
+   mailbox: string;
+   uids: number[];
+}
+
 export interface SendEmailRequest {
    accountID?: number;
    to: EmailAddress[];

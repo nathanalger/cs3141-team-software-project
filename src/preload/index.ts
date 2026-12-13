@@ -3,6 +3,7 @@ import type { SettingValue, SettingsValues } from '../types/settings';
 import type {
    AccountInput,
    AccountUpdateInput,
+   DeleteEmailsRequest,
    FetchEmailsRequest,
    MailboxInfo,
    MailboxSyncRequest,
@@ -25,6 +26,8 @@ contextBridge.exposeInMainWorld('desktop', {
       ipcRenderer.invoke('mail:get-sync-state', request),
    fetchEmails: (request?: FetchEmailsRequest): Promise<StoredEmail[]> =>
       ipcRenderer.invoke('mail:fetch-emails', request ?? {}),
+   deleteEmails: (request: DeleteEmailsRequest): Promise<void> =>
+      ipcRenderer.invoke('mail:delete-emails', request),
    sendEmail: (request: SendEmailRequest): Promise<SendEmailResult> =>
       ipcRenderer.invoke('mail:send-email', request),
    getAttachmentPreview: (attachmentID: number): Promise<string> =>

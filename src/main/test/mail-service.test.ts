@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
       listByFolder: vi.fn(),
       listAttachments: vi.fn(),
       addAttachments: vi.fn(),
+      deleteByUids: vi.fn(),
    },
    folderDao: {
       getOrCreate: vi.fn(),
@@ -29,6 +30,7 @@ const mocks = vi.hoisted(() => ({
       mailbox: undefined as unknown,
       fetchAll: vi.fn(),
       append: vi.fn(),
+      messageDelete: vi.fn(),
    },
    lock: { release: vi.fn() },
    transporter: {
@@ -46,6 +48,7 @@ const mocks = vi.hoisted(() => ({
    writeAttachment: vi.fn(),
    readEml: vi.fn(),
    removeEml: vi.fn(),
+   removeAttachments: vi.fn(),
    removeFolderDir: vi.fn(),
    simpleParser: vi.fn(),
 }))
@@ -67,12 +70,14 @@ vi.mock('../dao/EmailFolderDao', () => ({
 vi.mock('../email-filesystem', () => ({
    readEml: mocks.readEml,
    removeEml: mocks.removeEml,
+   removeAttachments: mocks.removeAttachments,
    removeFolderDir: mocks.removeFolderDir,
    writeEml: mocks.writeEml,
    writeAttachment: mocks.writeAttachment,
 }))
 
 import {
+   deleteEmails,
    fetchEmails,
    getMailboxSyncState,
    listMailboxes,
@@ -142,6 +147,46 @@ describe('mail service', () => {
       mocks.emailDao.listByFolder.mockReturnValue([])
       mocks.emailDao.listAttachments.mockReturnValue([])
       mocks.writeAttachment.mockResolvedValue('attachments/1/0-file.txt')
+      mocks.imap.messageDelete.mockResolvedValue(true)
+      mocks.emailDao.deleteByUids.mockReturnValue([])
+      mocks.removeAttachments.mockResolvedValue(undefined)
+   })
+
+   it('rejects delete requests without a mailbox or valid UIDs before connecting', async () => {
+      await expect(deleteEmails({ mailbox: ' ', uids: [1] })).rejects.toThrow('A mailbox is required.')
+      await expect(deleteEmails({ mailbox: 'INBOX', uids: [] })).rejects.toThrow('At least one valid message UID')
+      await expect(deleteEmails({ mailbox: 'INBOX', uids: [0] })).rejects.toThrow('At least one valid message UID')
+      await expect(deleteEmails({ mailbox: 'INBOX', uids: [1.5] })).rejects.toThrow('At least one valid message UID')
+      expect(mocks.imap.connect).not.toHaveBeenCalled()
+   })
+
+   it('expunges messages on the server, then removes local rows, files and attachments', async () => {
+      mocks.imap.mailbox = { delimiter: '.' }
+      mocks.folderDao.getOrCreate.mockReturnValue({ folderID: 2, pathOnDisk: '1/2', uidValidity: 9 })
+      mocks.emailDao.deleteByUids.mockReturnValue(['3.eml', '7.eml'])
+
+      await deleteEmails({ accountID: 1, mailbox: 'INBOX', uids: [3, 7, 3] })
+
+      expect(mocks.imap.getMailboxLock).toHaveBeenCalledWith('INBOX')
+      expect(mocks.imap.messageDelete).toHaveBeenCalledWith([3, 7], { uid: true })
+      expect(mocks.folderDao.getOrCreate).toHaveBeenCalledWith(1, 'INBOX', '.')
+      expect(mocks.emailDao.deleteByUids).toHaveBeenCalledWith(2, [3, 7])
+      expect(mocks.removeEml.mock.calls).toEqual([['1/2', '3.eml'], ['1/2', '7.eml']])
+      expect(mocks.removeAttachments.mock.calls).toEqual([['1/2', 3], ['1/2', 7]])
+      expect(mocks.lock.release).toHaveBeenCalledOnce()
+      expect(mocks.imap.logout).toHaveBeenCalledOnce()
+      expect(mocks.imap.close).toHaveBeenCalledOnce()
+   })
+
+   it('keeps local copies when the server delete fails', async () => {
+      mocks.imap.mailbox = { delimiter: '/' }
+      mocks.imap.messageDelete.mockResolvedValue(false)
+
+      await expect(deleteEmails({ mailbox: 'INBOX', uids: [3] })).rejects.toThrow('could not be deleted')
+      expect(mocks.emailDao.deleteByUids).not.toHaveBeenCalled()
+      expect(mocks.removeEml).not.toHaveBeenCalled()
+      expect(mocks.lock.release).toHaveBeenCalledOnce()
+      expect(mocks.imap.close).toHaveBeenCalledOnce()
    })
 
    it('rejects invalid outgoing message fields before opening an SMTP transport', async () => {

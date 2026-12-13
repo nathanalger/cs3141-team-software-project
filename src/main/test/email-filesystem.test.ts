@@ -70,6 +70,18 @@ describe('email filesystem', () => {
       expect(await filesystem.writeAttachment('1/2', 5, 1, '...', content)).toBe('attachments/5/1-attachment')
    })
 
+   it('removes all attachments for one UID and ignores UIDs without any', async () => {
+      filesystem.init()
+      await filesystem.writeAttachment('1/2', 5, 0, 'a.txt', Buffer.from('a'))
+      await filesystem.writeAttachment('1/2', 6, 0, 'b.txt', Buffer.from('b'))
+
+      await filesystem.removeAttachments('1/2', 5)
+      await filesystem.removeAttachments('1/2', 99)
+
+      await expect(stat(join(userDataPath, 'mail', '1', '2', 'attachments', '5'))).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(filesystem.readAttachment('1/2', 'attachments/6/0-b.txt')).resolves.toEqual(Buffer.from('b'))
+   })
+
    it('refuses attachment paths that resolve outside the mail root', () => {
       filesystem.init()
 

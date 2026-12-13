@@ -1,4 +1,5 @@
-import { Box, Checkbox, Typography } from '@mui/joy';
+import { Box, Button, Checkbox, IconButton, Typography } from '@mui/joy';
+import DeleteOutlined from '@mui/icons-material/DeleteOutlined';
 import { type StoredEmail } from '../../../types/email';
 import type { SxProps } from '@mui/joy/styles/types';
 import { useState } from 'react';
@@ -15,18 +16,24 @@ const EmailGrid = ({
    onClick,
    showPreview = true,
    showReceivedDate = true,
+   onDelete,
 }: {
    messages?: StoredEmail[];
    onClick?: (storedEmail: StoredEmail) => void;
+   onDelete?: (emails: StoredEmail[]) => void;
    showPreview?: boolean;
    showReceivedDate?: boolean;
 }) => {
-   const [selectedMessages, setSelectedMessages] = useState<number[]>([]);
+   const [selection, setSelection] = useState<number[]>([]);
+   // Messages that are no longer listed (for example after a delete) drop out of the selection.
+   const selectedMessages = selection.filter((uid) => messages.some((email) => email.uid === uid));
    const activeSelect = selectedMessages.length > 0;
 
    const toggleSelectedMessage = (uid: number) => {
-      setSelectedMessages((prev) =>
-         prev.includes(uid) ? prev.filter((selectedUid) => selectedUid !== uid) : [...prev, uid],
+      setSelection(
+         selectedMessages.includes(uid)
+            ? selectedMessages.filter((selectedUid) => selectedUid !== uid)
+            : [...selectedMessages, uid],
       );
    };
 
@@ -42,12 +49,27 @@ const EmailGrid = ({
             sx={{
                width: '100%',
                pb: 2,
+               minHeight: 32,
+               display: 'flex',
+               alignItems: 'center',
+               gap: 1,
                borderBottom: (t) => `1px solid ${t.palette.divider}`,
             }}
          >
-            <Typography level="body-sm">
+            <Typography level="body-sm" sx={{ flex: 1 }}>
                Displaying {messages.length} emails. {activeSelect && `${selectedMessages.length} message(s) selected.`}
             </Typography>
+            {onDelete && activeSelect && (
+               <Button
+                  size="sm"
+                  color="danger"
+                  variant="soft"
+                  startDecorator={<DeleteOutlined />}
+                  onClick={() => onDelete(messages.filter((email) => selectedMessages.includes(email.uid)))}
+               >
+                  Delete selected
+               </Button>
+            )}
          </Box>
 
          {messages.map((email, idx) => (
@@ -64,6 +86,9 @@ const EmailGrid = ({
                      px: 1,
                      '&:hover': {
                         bgcolor: (t) => t.palette.background.popup,
+                     },
+                     '&:hover .email-row-delete, & .email-row-delete:focus-visible': {
+                        opacity: 1,
                      },
                   }}
                >
@@ -120,6 +145,20 @@ const EmailGrid = ({
                         </Typography>
                      )}
                   </Box>
+
+                  {onDelete && (
+                     <IconButton
+                        className="email-row-delete"
+                        size="sm"
+                        color="danger"
+                        variant="plain"
+                        aria-label={`Delete ${email.message.subject || 'email'}`}
+                        onClick={() => onDelete([email])}
+                        sx={{ opacity: 0 }}
+                     >
+                        <DeleteOutlined />
+                     </IconButton>
+                  )}
                </Box>
             </Box>
          ))}
