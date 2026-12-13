@@ -3,7 +3,7 @@ import { app, BrowserWindow, ipcMain, Menu, nativeTheme, type IpcMainInvokeEvent
 import { join } from 'node:path';
 import * as config from '../config';
 import { readSettings, writeSetting } from './settings';
-import { fetchEmails, getMailboxSyncState, listMailboxes, sendEmail, testMailConnections } from './mail-service';
+import { deleteEmails, fetchEmails, getMailboxSyncState, listMailboxes, sendEmail, testMailConnections } from './mail-service';
 import { init as initializeDatabase } from './db';
 import { AccountDao } from './dao/AccountDao';
 import { init as initMailStore } from './email-filesystem';
@@ -11,6 +11,7 @@ import { getAttachmentPreview, openAttachment, saveAttachment } from './attachme
 import type {
    AccountInput,
    AccountUpdateInput,
+   DeleteEmailsRequest,
    FetchEmailsRequest,
    MailboxSyncRequest,
    SendEmailRequest,
@@ -84,6 +85,11 @@ ipcMain.handle('mail:get-sync-state', async (event, request: MailboxSyncRequest)
 ipcMain.handle('mail:fetch-emails', async (event, request: FetchEmailsRequest) => {
    getWindowFromEvent(event);
    return await fetchEmails(request);
+});
+
+ipcMain.handle('mail:delete-emails', async (event, request: DeleteEmailsRequest) => {
+   getWindowFromEvent(event);
+   await deleteEmails(request);
 });
 
 ipcMain.handle('mail:send-email', async (event, request: SendEmailRequest) => {

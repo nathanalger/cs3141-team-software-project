@@ -278,6 +278,22 @@ export class EmailDao extends BaseDao {
       });
    }
 
+   /** Deletes the given UIDs from a folder and returns the fileNames of the removed rows. */
+   deleteByUids(folderID: number, uids: number[]): string[] {
+      return this.transaction(() => {
+         const find = this.db.prepare('SELECT fileName FROM Emails WHERE folderID = ? AND uid = ?');
+         const remove = this.db.prepare('DELETE FROM Emails WHERE folderID = ? AND uid = ?');
+         const removedFiles: string[] = [];
+         for (const uid of uids) {
+            const row = find.get(folderID, uid) as { fileName: string | null } | undefined;
+            if (!row) continue;
+            remove.run(folderID, uid);
+            if (row.fileName) removedFiles.push(row.fileName);
+         }
+         return removedFiles;
+      });
+   }
+
    listByFolder(
       folderID: number,
       limit: number,

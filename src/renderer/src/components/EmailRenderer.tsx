@@ -2,7 +2,7 @@ import { Box, Button, Divider, Typography, useColorScheme } from '@mui/joy';
 import { useEffect, useRef, useState } from 'react';
 import interRegular from '@fontsource/inter/files/inter-latin-400-normal.woff2?inline';
 import type { StoredEmail } from '../../../types/email';
-import { ArrowBack } from '@mui/icons-material';
+import { ArrowBack, DeleteOutlined } from '@mui/icons-material';
 
 const formatAddresses = (addresses: StoredEmail['message']['from']) =>
    addresses.map(({ name, address }) => (name ? `${name} <${address}>` : address)).join(', ');
@@ -23,7 +23,15 @@ function normalizeContentId(contentId: string): string {
    return normalized.toLowerCase();
 }
 
-const EmailRenderer = ({ email, onBack }: { email: StoredEmail; onBack: () => void }) => {
+const EmailRenderer = ({
+   email,
+   onBack,
+   onDelete,
+}: {
+   email: StoredEmail;
+   onBack: () => void;
+   onDelete?: () => void;
+}) => {
    const { message } = email;
    const htmlFrame = useRef<HTMLIFrameElement>(null);
    const { mode, systemMode } = useColorScheme();
@@ -166,15 +174,16 @@ const EmailRenderer = ({ email, onBack }: { email: StoredEmail; onBack: () => vo
 
    return (
       <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2, minWidth: 0 }}>
-         <Button
-            onClick={onBack}
-            size={'sm'}
-            sx={{ alignSelf: 'flex-start' }}
-            variant="plain"
-            startDecorator={<ArrowBack />}
-         >
-            Back to folder
-         </Button>
+         <Box sx={{ display: 'flex', justifyContent: 'space-between', gap: 1 }}>
+            <Button onClick={onBack} size={'sm'} variant="plain" startDecorator={<ArrowBack />}>
+               Back to folder
+            </Button>
+            {onDelete && (
+               <Button onClick={onDelete} size={'sm'} variant="soft" color="danger" startDecorator={<DeleteOutlined />}>
+                  Delete
+               </Button>
+            )}
+         </Box>
 
          <Typography level="h2">{message.subject || '(No subject)'}</Typography>
 

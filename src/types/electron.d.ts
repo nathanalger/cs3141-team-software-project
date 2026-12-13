@@ -4,6 +4,7 @@ import type {
    Account,
    AccountInput,
    AccountUpdateInput,
+   DeleteEmailsRequest,
    FetchEmailsRequest,
    MailboxInfo,
    MailboxSyncRequest,
@@ -28,6 +29,7 @@ declare global {
          listMailboxes: (accountID?: number) => Promise<MailboxInfo[]>;
          getMailboxSyncState: (request: MailboxSyncRequest) => Promise<MailboxSyncState>;
          fetchEmails: (request?: FetchEmailsRequest) => Promise<StoredEmail[]>;
+         deleteEmails: (request: DeleteEmailsRequest) => Promise<void>;
          sendEmail: (request: SendEmailRequest) => Promise<SendEmailResult>;
          getAttachmentPreview: (attachmentID: number) => Promise<string>;
          openAttachment: (attachmentID: number) => Promise<void>;
